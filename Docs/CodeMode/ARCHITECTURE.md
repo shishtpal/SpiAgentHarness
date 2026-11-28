@@ -31,17 +31,22 @@ The host must drain bridge requests while the runspace is running, not block in 
 | Write-AgentResult | pipeline input or explicit value | adds JSON-safe output |
 | Write-AgentImage | supported image input | existing multimodal output adapter, if available |
 | Write-AgentProgress | message | host UI, not model output |
-| Save-AgentState | -Key string -Value object | staged session state |
-| Get-AgentState | -Key string | JSON value or explicit missing result |
-| Remove-AgentState | -Key string | staged deletion |
-| Invoke-AgentDecision | existing decision request shape | existing decision service result |
+| Save-AgentState | -Key string -Value object | staged JSON value; no output |
+| Get-AgentState | -Key string | `{exists, value}` with a defensive copy |
+| Remove-AgentState | -Key string | staged deletion; returns whether it existed |
+| Invoke-AgentDecision | -Name string -Arguments hashtable | nested envelope from the authorized `questions` package |
 
 Illustrative nested response: `{ok:true, tool:"name", call_id:"...", data:{...}, error:null}`; failures use `{ok:false,error:{code,message,retryable}}`. Preserve actual structured/multimodal payloads and existing error semantics; normalize only at boundary. Keep incidental PowerShell output separate from explicit results; capture bounded diagnostics, avoid formatting objects prematurely. Serialize with explicit depth and limits; reject cycles/unsupported types without exposing secrets. Output ordering is deterministic for explicit writes; batch results ordered by input index.
 
-## Configuration (provisional)
-Phase 03 implements `-CodeMode Off|On|Only` and an explicit `-CodeModeConfigPath` JSON file (`{"Mode":"Only"}`); see the [usage notes](README.md#phase-03-discovery-and-exposure). Remaining settings below are provisional.
+## Session state and decisions
 
-`TimeoutSeconds=60`, `MaxTimeoutSeconds=300`, `MaxToolCallsPerExecution=100`, `MaxParallelToolCalls=4`, `MaxOutputChars=16000`, `MaxStateBytes=1048576`, `MaxStateValueBytes=262144`, `EnablePersistentState=true`, `EnableToolDiscovery=true`, `EnableDecisionModels=true`. Use existing config conventions and stricter existing limits. CLI overrides config only when explicitly supplied. Invalid values fail validation. No independent setting may bypass current shell or approval policies. `Only` retains mandatory interactive/control tools if required by current harness; document actual exceptions.
+The invocation context owns the committed state; the owner-thread bridge sees a per-script transaction and the worker sees only JSON requests and copies of returned values. A revision check and map swap commit under one lock after a successful script result. The context writer atomically exports committed state as a versioned `codeModeState` property outside `messages`; the snapshot's existing session ID and parent ID establish branch lineage. Import copies it into the new session, not into chat history. Compaction archives are not state exports.
+
+Typed decisions resolve live, authorized `questions` definitions and fixed active profiles. The bridge validates via the package schema and existing protocol adapters, prepares the exact payload, then obtains approval. Provider replies use the existing decision response validators; only structured results and usage cross into the runspace. Usage is separate from chat, and only successful validated responses are counted. Network budgets use the configured timeout and retries within the remaining script time, subject to the synchronous transport's cancellation limits.
+
+## Configuration
+
+`-CodeMode Off|On|Only` and explicit `-CodeModeConfigPath` (`{"Mode":"Only"}`) select exposure. CLI overrides the config's mode only when explicitly supplied. No independent setting bypasses current shell or approval policies. The script timeout defaults to 60 seconds and is capped at 300. Bridge operations share 100 requests per script. Output limits reuse `-MaxToolOutputChars`. State uses fixed quotas and existing context persistence (no separate state settings), and decision opt-in uses `-DecisionConfig` or `-DecisionConfigPath`. See [usage and limits](README.md#phase-04-session-state-and-decisions). Parallelism and further tuning are later phases.
 
 ## Failure model
 Stable errors: DISABLED, POLICY_DENIED, APPROVAL_DENIED, INVALID_ARGUMENT, TOOL_NOT_FOUND, TOOL_FAILED, TIMEOUT, CANCELLED, BUDGET_EXCEEDED, SERIALIZATION_FAILED, UNSUPPORTED, RECURSION_DENIED. Map to existing conventions as appropriate. Completed tool effects are not rolled back. Never retry or replay scripts automatically after partial execution. State staging rolls back on failed invocation, not external effects. Return bounded partial output and status when possible.

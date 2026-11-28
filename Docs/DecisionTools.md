@@ -61,6 +61,12 @@ This tool returns a recommendation and never clicks. Every result requires the c
 
 Both supplied handlers validate arguments locally against their configured JSON schema using PowerShell's `Test-Json`. External schema references are unsupported. Additional semantic validation checks questions, candidates, bounds, IDs, routing, and policy. Decision results must fit `-MaxToolOutputChars`; oversize output becomes an explicit error rather than a truncated decision.
 
+### Using questions inside CodeMode
+
+Enable the same `questions` package with `-DecisionConfigPath` or `-DecisionConfig` and run with `-CodeMode On` or `Only`. Inside CodeMode, `Invoke-AgentDecision -Name decision -Arguments @{ state = ...; questions = ... }` selects the exact authorized package name and uses its configured active profile. The helper is present only when at least one built-in question tool is available with a configured credential. It never accepts a model, endpoint, or credential override.
+
+Nested calls to a built-in question tool (including through `Invoke-AgentTool`) require approval of the evidence and destination, unless running in `-YOLO`. No chat history or state store is sent automatically. Existing direct decision tools and specialized screen/custom handlers retain their own behavior. See [CodeMode session state and decisions](CodeMode/README.md#phase-04-session-state-and-decisions) for the result envelope, usage reporting, and sample workflow.
+
 ## Add another tool without changing the transport
 
 The reusable layers are:

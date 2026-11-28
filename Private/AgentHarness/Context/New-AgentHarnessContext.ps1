@@ -22,6 +22,10 @@ function New-AgentHarnessContext {
         $snapshot.stopReason = $StopReason
     }
     if ($Context.ParentContextSessionId) { $snapshot.parentSessionId = $Context.ParentContextSessionId }
+    if ($Context.CodeModeState) {
+        # Opaque to the model, including the summary request. Persist with the snapshot's atomic write.
+        $snapshot.codeModeState = ConvertTo-AgentHarnessCodeModeStateSnapshot -Store $Context.CodeModeState
+    }
     if ($Mode -eq 'Pruned') {
         $latest = $history[-1]
         $snapshot.messages = @($history | Where-Object { $_.role -in @('system', 'user') -or [object]::ReferenceEquals($_, $latest) } | ForEach-Object { @{ role = $_.role; content = $_.content } })

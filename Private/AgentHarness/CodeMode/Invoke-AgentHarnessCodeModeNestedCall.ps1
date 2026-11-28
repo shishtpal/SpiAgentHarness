@@ -1,7 +1,8 @@
 function Invoke-AgentHarnessCodeModeNestedCall {
     # Host-thread side of Invoke-AgentTool: policy, budget, schema validation, then the existing dispatcher.
     # Returns a normalized envelope as an ordered dictionary.
-    param([string]$Id, [string]$Name, [string]$ArgumentsJson, [hashtable]$State, [hashtable]$Context, [string]$Operation = 'invoke')
+    param([string]$Id, [string]$Name, [string]$ArgumentsJson, [hashtable]$State, [hashtable]$Context,
+        [string]$Operation = 'invoke', [hashtable]$Transaction)
 
     $envelope = [ordered]@{ ok = $false; tool = $Name; call_id = $Id; data = $null; error = $null; truncated = $false }
     $fail = {
@@ -11,13 +12,20 @@ function Invoke-AgentHarnessCodeModeNestedCall {
     }
 
     # Every attempt counts, including denied and invalid ones.
-    if ($Operation -eq 'discover') { $State.DiscoveryCalls = 1 + [int]$State.DiscoveryCalls } else { $State.ToolCalls++ }
-    if (($State.ToolCalls + [int]$State.DiscoveryCalls) -gt $State.MaxToolCalls) {
-        return & $fail 'BUDGET_EXCEEDED' "This execution exceeded $($State.MaxToolCalls) tool and discovery requests."
+    switch ($Operation) {
+        'discover' { $State.DiscoveryCalls = 1 + [int]$State.DiscoveryCalls }
+        'state' { $State.StateCalls = 1 + [int]$State.StateCalls }
+        default { $State.ToolCalls++ }
+    }
+    if (($State.ToolCalls + [int]$State.DiscoveryCalls + [int]$State.StateCalls) -gt $State.MaxToolCalls) {
+        return & $fail 'BUDGET_EXCEEDED' "This execution exceeded $($State.MaxToolCalls) bridge requests."
     }
     if ([datetime]::UtcNow -ge $State.DeadlineUtc) { return & $fail 'TIMEOUT' 'The CodeMode deadline passed before dispatch; the tool was not run.' }
     if ($Context.CodeMode -notin @('On', 'Only') -or -not $Context.AllowShell -or -not $Context.AllowWrite) { return & $fail 'POLICY_DENIED' 'CodeMode is no longer permitted; the tool was not run.' }
     if ($State.Redirected) { return & $fail 'APPROVAL_DENIED' 'The user supplied guidance at an earlier approval prompt; remaining nested calls are skipped.' }
+    if ($Operation -eq 'state') {
+        return Invoke-AgentHarnessCodeModeStateRequest -Envelope $envelope -ArgumentsJson $ArgumentsJson -Transaction $Transaction
+    }
     $toolTable = $Context.CodeModeToolTable
     if ($Operation -eq 'discover') {
         try { $query = ConvertFrom-Json -InputObject $ArgumentsJson -AsHashtable -NoEnumerate -ErrorAction Stop }
@@ -34,6 +42,9 @@ function Invoke-AgentHarnessCodeModeNestedCall {
     # Names are exact: the registry dictionary itself compares keys case-insensitively.
     $tool = if ($toolTable -and @($toolTable.Keys) -ccontains $Name) { $toolTable[$Name] } else { $null }
     if ($Name -ceq 'codemode' -or ($tool -and $tool.CodeModeTool)) { return & $fail 'RECURSION_DENIED' 'CodeMode cannot invoke codemode recursively.' }
+    if ($Operation -eq 'decision' -or $tool.QuestionDecisionDefinition) {
+        return Invoke-AgentHarnessCodeModeDecision -Envelope $envelope -Tool $tool -ArgumentsJson $ArgumentsJson -State $State -Context $Context
+    }
     if (-not (Test-AgentHarnessCodeModeMetadata -Name $Name -Tool $tool)) {
         return & $fail 'TOOL_NOT_FOUND' 'No authorized tool with that exact, case-sensitive name was found.'
     }

@@ -1,6 +1,8 @@
 function Get-AgentHarnessCodeModeHelpers {
     # Function bodies injected into each fresh CodeMode runspace. They only touch the per-invocation collector.
-    [ordered]@{
+    param([switch]$EnableState, [switch]$EnableDecision)
+
+    $helpers = [ordered]@{
         'Write-AgentResult' = @'
 [CmdletBinding()]
 param(
@@ -76,7 +78,10 @@ $fail = {
 if ($null -eq $Arguments) { $Arguments = @{} }
 if ($Arguments -isnot [System.Collections.IDictionary]) { return & $fail 'INVALID_ARGUMENT' 'Arguments must be a hashtable.' }
 try { $json = ConvertTo-Json -InputObject $Arguments -Depth 64 -Compress -WarningAction Stop -ErrorAction Stop }
-catch { return & $fail 'INVALID_ARGUMENT' "Arguments could not be converted to JSON: $($_.Exception.Message)" }
+catch {
+    if ($Operation -in @('decision', 'state')) { return & $fail 'INVALID_ARGUMENT' 'Arguments could not be converted to JSON.' }
+    return & $fail 'INVALID_ARGUMENT' "Arguments could not be converted to JSON: $($_.Exception.Message)"
+}
 if ($json.Length -gt 1048576) { return & $fail 'INVALID_ARGUMENT' 'Arguments exceed 1,048,576 JSON characters.' }
 $request = [hashtable]::Synchronized(@{
         Id = $id; Name = $Name; Arguments = $json; Operation = $Operation; Response = $null; Done = $false; Abandoned = $false
@@ -95,7 +100,7 @@ try {
             if ($request.Abandoned) { return & $fail $code 'No host response arrived before the execution ended; the tool may not have run.' }
         }
     }
-    if ($Operation -eq 'discover') {
+    if ($Operation -in @('discover', 'state', 'decision')) {
         $options = [System.Text.Json.JsonDocumentOptions]::new()
         $options.MaxDepth = 100
         $document = [System.Text.Json.JsonDocument]::Parse([string]$request.Response, $options)
@@ -123,4 +128,41 @@ process {
 }
 '@
     }
+    if ($EnableState) {
+        $helpers['ConvertTo-AgentHarnessCodeModeStateJson'] = ${function:ConvertTo-AgentHarnessCodeModeStateJson}.ToString()
+        $helpers['ConvertFrom-AgentHarnessContextJson'] = ${function:ConvertFrom-AgentHarnessContextJson}.ToString()
+        $helpers['Save-AgentState'] = @'
+[CmdletBinding()]
+param([Parameter(Mandatory, Position = 0)][AllowEmptyString()][string]$Key,
+    [Parameter(Mandatory, Position = 1)][AllowNull()][AllowEmptyString()][AllowEmptyCollection()][object]$Value)
+$json = ConvertTo-AgentHarnessCodeModeStateJson -Value $Value
+$r = Invoke-AgentCodeModeRequest -Name 'Save-AgentState' -Operation state -Arguments @{ action = 'save'; key = $Key; value_json = $json }
+if (-not $r.ok) { throw "$($r.error.code): $($r.error.message)" }
+'@
+        $helpers['Get-AgentState'] = @'
+[CmdletBinding()]
+param([Parameter(Mandatory, Position = 0)][AllowEmptyString()][string]$Key)
+$r = Invoke-AgentCodeModeRequest -Name 'Get-AgentState' -Operation state -Arguments @{ action = 'get'; key = $Key }
+if (-not $r.ok) { throw "$($r.error.code): $($r.error.message)" }
+$value = $null
+if ($r.data.exists) { $value = ConvertFrom-AgentHarnessContextJson -Json $r.data.value_json }
+@{ exists = $r.data.exists; value = $value }
+'@
+        $helpers['Remove-AgentState'] = @'
+[CmdletBinding()]
+param([Parameter(Mandatory, Position = 0)][AllowEmptyString()][string]$Key)
+$r = Invoke-AgentCodeModeRequest -Name 'Remove-AgentState' -Operation state -Arguments @{ action = 'remove'; key = $Key }
+if (-not $r.ok) { throw "$($r.error.code): $($r.error.message)" }
+$r.data.removed
+'@
+    }
+    if ($EnableDecision) {
+        $helpers['Invoke-AgentDecision'] = @'
+[CmdletBinding()]
+param([Parameter(Mandatory, Position = 0)][string]$Name,
+    [Parameter(Mandatory, Position = 1)][AllowNull()][object]$Arguments)
+Invoke-AgentCodeModeRequest -Name $Name -Arguments $Arguments -Operation decision
+'@
+    }
+    $helpers
 }

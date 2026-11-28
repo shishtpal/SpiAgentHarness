@@ -161,6 +161,7 @@ finally {
         param($native, $confirmation)
         Set-Item -LiteralPath Function:script:New-AgentHarnessNativeProcess -Value $native
         Set-Item -LiteralPath Function:script:Confirm-AgentHarnessAction -Value $confirmation
-        Remove-Item -LiteralPath Function:script:Get-Command
+        # Inside the module, the Function provider needs the unqualified name to remove the mock.
+        Remove-Item -LiteralPath Function:Get-Command
     } $savedPythonNative $savedPythonConfirmation
 }

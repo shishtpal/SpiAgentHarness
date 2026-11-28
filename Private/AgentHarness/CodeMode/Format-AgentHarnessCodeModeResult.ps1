@@ -7,7 +7,8 @@ function Format-AgentHarnessCodeModeResult {
         [hashtable]$State,
         [object]$Output,
         [object]$Streams,
-        [int]$Limit
+        [int]$Limit,
+        [ref]$Succeeded
     )
 
     $itemChars = [Math]::Max(200, [int]($Limit / 8))
@@ -30,6 +31,7 @@ function Format-AgentHarnessCodeModeResult {
             "$line$($record.Exception.Message)"
         })
     $ok = $Status -eq 'completed'
+    if ($null -ne $Succeeded) { $Succeeded.Value = $ok }
     $envelope = [ordered]@{
         ok          = $ok
         status      = $Status
@@ -55,6 +57,7 @@ function Format-AgentHarnessCodeModeResult {
     if ($text.Length -le $Limit) { return $text }
     $envelope.results = @()
     $envelope.ok = $false
+    if ($null -ne $Succeeded) { $Succeeded.Value = $false }
     if ($ok) {
         $envelope.error = [ordered]@{ code = 'BUDGET_EXCEEDED'; message = "Explicit results exceeded the $Limit character tool output limit and were omitted. The script already ran; write a smaller summary instead of replaying side effects."; retryable = $false }
     }

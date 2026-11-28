@@ -129,8 +129,8 @@
 .PARAMETER SaveContextPath
     Explicitly save context after the final completed task, including with
     NoCompletionPrompt. Relative paths resolve against WorkingDirectory. Existing
-    files are replaced atomically; paths containing links are rejected. No save
-    occurs on provider failure or iteration exhaustion.
+    files are replaced atomically; paths containing links are rejected. Includes
+    committed CodeMode state. No save occurs on provider failure or iteration exhaustion.
 
 .PARAMETER ContextMode
     Export Raw (default), Pruned (all user messages and latest final answer), or
@@ -206,6 +206,10 @@
     helpers inside scripts for other tools. CodeMode runs approved raw PowerShell
     with host privileges; NOT sandboxed. If built-ins, shell or writes are denied,
     On omits codemode and Only fails. Nested calls retain their own approvals.
+    Scripts can stage small JSON values across calls with Save/Get/Remove-AgentState.
+    Context saves export state; resuming forks it. Where a configured question
+    decision tool is available, Invoke-AgentDecision uses its active profile and
+    a separate approval. PassThru reports CodeModeDecisionUsage separately.
     See Docs/CodeMode/README.md.
 
 .PARAMETER CodeModeConfigPath
@@ -441,6 +445,10 @@ function Invoke-AgentHarness {
         $savedContext = Read-AgentHarnessContext -Root $ctx.Root -Path $ContextPath
         $History = $savedContext.messages
         $ctx.ParentContextSessionId = $savedContext.sessionId
+        if ($savedContext.ContainsKey('codeModeState')) {
+            # A resume forks the saved state into this invocation's new session, even when helpers are off.
+            $ctx.CodeModeState = ConvertFrom-AgentHarnessCodeModeStateSnapshot -Snapshot $savedContext.codeModeState
+        }
         if (-not $PSBoundParameters.ContainsKey('Provider')) { $Provider = $savedContext.provider }
         if (-not $PSBoundParameters.ContainsKey('Model') -and -not $Pick -and -not $PSBoundParameters.ContainsKey('ModelFilter') -and $Provider -eq $savedContext.provider) {
             $Model = $savedContext.model
@@ -488,7 +496,10 @@ function Invoke-AgentHarness {
     # The host bridge sees the live registry, not the provider-facing view.
     if ($CodeMode -ne 'Off') { $ctx.CodeModeToolTable = $toolTable }
     $exposure = Get-AgentHarnessCodeModeExposure -ToolTable $toolTable -Mode $CodeMode
-    $codeModeInstructions = Get-AgentHarnessCodeModeInstructions -Exposure $exposure -Mode $CodeMode
+    if ($CodeMode -ne 'Off' -and $exposure['codemode'].CodeModeTool -and -not $ctx.CodeModeState) {
+        $ctx.CodeModeState = New-AgentHarnessCodeModeStateStore
+    }
+    $codeModeInstructions = Get-AgentHarnessCodeModeInstructions -Exposure $exposure -Mode $CodeMode -Context $ctx
     $systemPrompt = Get-AgentHarnessSystemPrompt -WorkingDirectory $ctx.Root -CodeModeInstructions $codeModeInstructions `
         -AdditionalInstructions $Instructions -NoAgentsFile:$NoAgentsFile -SkillState $ctx.SkillState -AgentProfile $AgentProfile -PretendAgent $PretendAgent
     $messages = New-AgentHarnessMessages -SystemPrompt $systemPrompt -Prompt $promptText -History $History `
@@ -732,7 +743,7 @@ function Invoke-AgentHarness {
                 $iteration, $totalTimer.Elapsed.TotalSeconds, $tokIn, $tokOut, $used.Provider, $used.Id) 'Cyan'
 
         if ($PassThru) {
-            [pscustomobject]@{
+            $result = [pscustomobject]@{
                 Answer            = $final
                 PersonaName       = $personaName
                 Provider          = $used.Provider
@@ -751,6 +762,12 @@ function Invoke-AgentHarness {
                 CompactedMedia    = $ctx.AutoCompact.CompactedMedia
                 ContextArchivePaths = $ctx.AutoCompact.ArchivePaths.ToArray()
             }
+            if ($CodeMode -ne 'Off' -and $ctx.CodeModeState) {
+                $usage = @()
+                if ($ctx.CodeModeDecisionUsage) { $usage = $ctx.CodeModeDecisionUsage.ToArray() }
+                $result | Add-Member -NotePropertyName CodeModeDecisionUsage -NotePropertyValue $usage
+            }
+            $result
         }
         else { $final }
     }

@@ -40,7 +40,10 @@ function New-AgentHarnessDecisionState {
         }
         Assert-AgentHarnessDecisionConfig -Config $d.config
         if ($d.handler -eq 'screen_target') { Assert-AgentHarnessScreenDecisionConfig -Config $d.config }
-        $definitions[$name] = @{ Definition = $d; Handler = $registry[$d.handler] }
+        $definitions[$name] = @{
+            Definition = $d; Handler = $registry[$d.handler]
+            BuiltinQuestions = ($d.handler -eq 'questions' -and -not ($Handlers -and $Handlers.ContainsKey('questions')))
+        }
     }
     @{
         Definitions = $definitions

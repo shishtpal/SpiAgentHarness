@@ -16,8 +16,8 @@ Actual source mapping:
 |---|---|---|---|
 | 01 | Implemented | `-CodeModeOnly`: 218 checks passed (includes fixture import checks); full suites pass (21 / 2429 / 545) | See Phase 01 notes |
 | 02 | Implemented | `-CodeModeOnly`: 243 checks passed (25 new bridge checks); full suites pass (21 / 2454 / 549) | See Phase 02 notes |
-| 03 | Not started | — | — |
-| 04 | Not started | — | — |
+| 03 | Implemented | Focused 273; full suites 21 / 2484 / 552 | See Phase 03 notes |
+| 04 | Implemented | Focused 371; full suites 21 / 2582 / 556 | See Phase 04 notes |
 | 05 | Not started | — | — |
 | 06 | Not started | — | — |
 
@@ -113,3 +113,29 @@ Acceptance coverage: `Tests/AgentHarness.CodeModeDiscovery.Tests.ps1` covers mod
 Verification (PowerShell 7.6.9): `Tests/Invoke-AgentHarness.Tests.ps1 -CodeModeOnly`: 273 checks; `Tests/Invoke-ModuleIntegration.Tests.ps1`: 21 checks; `Tests/Invoke-DecisionModel.Tests.ps1`: 552 checks. The full `Tests/Invoke-AgentHarness.Tests.ps1` run passed 2,484 checks with a 900-second deadline; the initial 360-second run timed out late in the suite. `git diff --check` and `git diff --cached --check` passed. The compact-resume fixture intentionally sends best-effort under a very small budget and emits the existing compaction warnings. Providers were mocked; PowerShell 7.0 and live providers were not tested.
 
 Limitations: FullLanguage is not a sandbox. Paging is over the live registry, so offsets may shift across changes. The harness still registers MCP tools at connect time; Phase 03 does not add live MCP list-change subscriptions or reconnect logic. Discovery cannot identify arbitrary secrets mislabeled in custom or server metadata; never embed them there. Token counts are estimates, and historical context can contain already retrieved tool metadata. No later-phase helpers or new runtime dependencies were added.
+
+## Phase 04 — Session state and typed decisions
+
+Audit (base `ac5a417`): `Public/Invoke-AgentHarness.ps1` owns the invocation context, creates a new `ContextSessionId` on each start and records `ParentContextSessionId` on resume. `Read-AgentHarnessContext` validates the saved envelope; `New-AgentHarnessContext` builds raw, pruned, summary and recovery snapshots and `Write-AgentHarnessContext` flushes a temporary file and atomically replaces the destination. No shared live session database exists. `New-AgentHarnessDecisionState` registers opt-in tool packages with fixed active profiles and host handlers. The `questions` handler already uses the provider registry, `Invoke-DecisionModel`, the OpenRouter/OpenAI Decisions/Systemone adapters and response validators. Direct decision tools previously returned usage but did not add it to chat totals.
+
+Implementation decisions:
+- `Invoke-AgentHarnessCodeModeState.ps1` adds a session-owned committed store, private per-script transaction, read-your-writes, defensive JSON copies, revision-checked commit, and versioned export/import. `ConvertTo-AgentHarnessCodeModeStateJson.ps1` validates an explicit type set, depth, cycles and Unicode, and serializes with ordinal object keys. Fixed quotas: 256 keys, 128 ASCII characters per key, 64 KiB per value, 1 MiB total (UTF-8 keys + JSON bytes). Invalid changes keep the prior value. Only the owner thread holds the transaction; helper requests use the existing bridge and request budget.
+- Successful bounded script results commit staged changes as one map swap. Failed scripts, timeouts, cancellation, guidance and nonterminating PowerShell errors while mutating state do not commit. Conflicting in-flight updates return `STATE_CONFLICT` and are not retried. External effects and billed requests are not rolled back. Successful context saves atomically include the committed map outside `messages`; summaries do not implicitly transmit it. A resume forks by value. No new files are written solely for state; Off preserves inherited state in subsequent exports but exposes no state helpers.
+- `Invoke-AgentHarnessCodeModeDecision.ps1` selects only an exact, authorized built-in `questions` tool and its configured active profile. Helper/prompt exposure requires a configured credential. It shares schema validation, profile options, prepared payload/response validation, auth and transport with the existing service. After validating and building the request it prompts separately with the destination and submitted evidence (including attachment paths); YOLO retains its normal behavior. Nested `Invoke-AgentTool` to the same question tool cannot bypass this gate. No implicit context, raw provider responses, model overrides or fallback. Existing direct tools and screen/custom handlers retain their policies.
+- `Invoke-DecisionModelPreparedRequest.ps1` centralizes submission and result normalization without a public API change. Bounded transport caps connection/read timeouts (read timeout where available) and normal retry delays by remaining script time. CodeMode normalizes errors and records one `CodeModeDecisionUsage` entry per valid reply, even when the script later fails; no double-counting in chat token totals. The usage record is available via `-PassThru`, not persisted in the context store.
+
+Acceptance coverage:
+- `Tests/AgentHarness.CodeModeState.Tests.ps1`: fresh runspaces, read/save/remove, null/missing and array distinctions, defensive copies, deterministic ordering, key/value/total UTF-8 quotas, invalid input and cycles, rollback (throw, nonterminating error, oversized result and timeout), external effects retained, and simulated interleaved commits.
+- `Tests/AgentHarness.CodeModeStateContext.Tests.ps1`: raw/pruned/summary export, resume, session and sibling isolation, Off/absence, no automatic payload injection, corrupt snapshots, and synthetic replacement failure after the temporary write leaves the old file intact.
+- `Tests/AgentHarness.CodeModeDecision.Tests.ps1`: mocked transport for all three protocols and question types, attachment and approval data, exact routing and usage, malformed/unavailable/failed/timed-out requests, revoked policy, nested budget, denial/redirection, and conditional exposure.
+
+Verification on PowerShell 7.6.9 (all exit 0):
+- `pwsh -NoProfile -File Tests/Invoke-AgentHarness.Tests.ps1 -CodeModeOnly`: 371 checks.
+- `pwsh -NoProfile -File Tests/Invoke-AgentHarness.Tests.ps1`: 2,582 checks.
+- `pwsh -NoProfile -File Tests/Invoke-ModuleIntegration.Tests.ps1`: 21 checks.
+- `pwsh -NoProfile -File Tests/Invoke-DecisionModel.Tests.ps1`: 556 checks.
+- Focused `-PythonOnly`: 268 checks. Python followed by CodeMode in the same fixture passed 444 checks. The documented classify/filter script saved the expected match in a mocked run. PowerShell parsing, CRLF formatting, and staged/unstaged `git diff --check` passed.
+
+An earlier full run mixed an old module copy and a revised test; the next run found the Python fixture leaking its `Get-Command` mock. `Tests/AgentHarness.Python.Tests.ps1` and the CodeMode decision test now remove their scoped mocks correctly. The final full harness run passed, with expected warnings from synthetic compaction and recovery fixtures. No live providers or real credentials used.
+
+Limits: PowerShell 7.0 itself was not exercised. The synchronous HTTP transport and approval UI can still return after the script deadline; a late response is not delivered and already-sent work cannot be canceled reliably. Context exports are plaintext; do not store secrets. Different resume branches have independent state, but users explicitly overwriting the same export path retain the existing replace behavior. Compaction archives are not snapshots. No Phase 05 parallelism or generalized cancellation added.

@@ -15,6 +15,7 @@ function Get-AgentHarnessDecisionTools {
                 & $invoke -Arguments $a -Context $ctx -Name $name
             }.GetNewClosure()
         }
+        if ($State.Definitions[$name].BuiltinQuestions) { $tools[$name].QuestionDecisionDefinition = $definition }
     }
     $tools
 }

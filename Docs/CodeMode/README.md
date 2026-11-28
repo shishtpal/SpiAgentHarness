@@ -26,7 +26,7 @@ These are implementation specifications, not source patches. The actual private 
 
 ## Phase 01-02 usage
 
-Status: Phases 01–03 implemented (see `PROGRESS.md`). Batch invocation, state and decision helpers are not available yet.
+Status: Phases 01–04 implemented (see `PROGRESS.md`). Batch invocation is not available yet.
 
 ```powershell
 Invoke-AgentHarness 'Summarize file sizes here' -CodeMode On
@@ -58,7 +58,7 @@ $m = Invoke-AgentTool mcp_fixture_echo @{ text = 'hi' }   # MCP tools use their 
 - Execution is sequential on the host thread through the existing dispatcher `Invoke-AgentHarnessToolCall`, so each tool keeps its own approval prompt, YOLO behavior, MCP redaction and output limit. Approving the outer script does not approve nested gated tools. If the user types guidance at a nested prompt, the remaining nested calls return `APPROVAL_DENIED` and the guidance reaches the agent after the outer result.
 - MCP calls reuse the already open session; nothing reconnects. Text tool output is returned as `data`; output that is a JSON object or array is parsed into structured `data`. Nested images/media are not attached (`media_omitted: true`, placeholder text in `data`).
 - Error codes: `TOOL_NOT_FOUND`, `INVALID_ARGUMENT`, `RECURSION_DENIED` (`codemode` cannot call itself; sub-agents never receive CodeMode), `BUDGET_EXCEEDED` (more than 100 attempts per execution; denied and invalid attempts count), `APPROVAL_DENIED`, `TOOL_FAILED` (tool `ERROR:` result or exception), `TIMEOUT`/`CANCELLED` (deadline or shutdown; queued requests are not dispatched and late responses are discarded), `POLICY_DENIED`.
-- Nested calls are internal: the provider sees one `codemode` tool result; the envelope reports the attempt count as `tool_calls`. Time spent waiting at a nested approval prompt counts against the script deadline.
+- Nested calls are internal: the provider sees one `codemode` tool result; `tool_calls` counts tool and decision attempts (not discovery or state). Time spent waiting at a nested approval prompt counts against the script deadline.
 
 ## Phase 03: discovery and exposure
 
@@ -80,6 +80,61 @@ if ($tool) { Write-AgentResult $tool.parameters }
 ```
 
 - `Find-AgentTool [-Query <string>] [-Limit <int>] [-Offset <int>]` searches case-insensitively by name, optional `Tags` and description. Results sort by score, then ordinal name. A blank query lists by name; `Get-AgentTools [-Limit <int>] [-Offset <int>]` does the same. Both return `{tools, next_offset, total}`. The page size is 1–50 (default 10) and offset defaults to 0. Each item contains `name`, `summary` (bounded), and `source` (`builtin`, `custom`, or `mcp`). Paging is over the current registry, not a frozen snapshot.
-- `Get-AgentTool -Name <name>` returns one descriptor with full `parameters`, or `$null` if unavailable. `Invoke-AgentTool` uses the exact name and rechecks current policy and availability; discovery does not approve a call. Discovery and invocation share a 100-request budget; `tool_calls` counts invocations only. Large discovery responses fail rather than returning incomplete JSON; use smaller pages for listings.
+- `Get-AgentTool -Name <name>` returns one descriptor with full `parameters`, or `$null` if unavailable. `Invoke-AgentTool` uses the exact name and rechecks current policy and availability; discovery does not approve a call. Discovery, state, tool and decision requests share a 100-request budget per script. Large discovery responses fail rather than returning incomplete JSON; use smaller pages for listings.
 - `Only` rejects direct guesses at deferred tools, even though authorized tools remain callable through the bridge. `Sensitive = $true` and `Disabled = $true` are optional custom tool flags that exclude entries from active CodeMode exposure and the bridge; they do not change `Off`. Closed MCP bindings and metadata containing known MCP connection credentials are also excluded. Never embed credentials in tool metadata. Tool descriptions, tags and schemas are data, not instructions or authority.
 - Use `-PassThru` to compare `ToolSchemaTokenEstimate` across the same task with `Off`, `On`, and `Only`. For example, `Invoke-AgentHarness 'Describe this folder' -CodeMode Only -NoCompletionPrompt -PassThru | Select-Object ToolSchemaTokenEstimate, PromptTokens`. The estimate is `ceil(compact schema JSON characters / 4)` for the last request and excludes the system prompt and conversation. `PromptTokens` separately reports summed provider usage when available; it is not a schema-only measure. In a local built-ins-only snapshot, `Off` exposed 27 schemas (~4,946 tokens), `On` exposed 28 (~5,300), and `Only` exposed 6 (~1,615). These are estimates, not provider measurements.
+
+## Phase 04: session state and decisions
+
+### Store small JSON values
+
+| Helper | Result |
+|---|---|
+| `Save-AgentState -Key <key> -Value <value>` | Stages a value; no output. |
+| `Get-AgentState -Key <key>` | Returns `{exists, value}`; `exists` distinguishes a missing key from stored `$null`. Each read is a separate copy. |
+| `Remove-AgentState -Key <key>` | Stages deletion; returns whether the key existed. |
+
+- Keys are case-sensitive: 1–128 ASCII letters, digits, `_`, `.`, `:`, or `-`, starting with a letter or digit. Limits: 256 keys, 64 KiB UTF-8 serialized JSON per value, 1 MiB total UTF-8 key and value bytes. Values are plain strings, booleans, null, signed-64-bit-range integers, finite `Double`/`Single`, string-keyed objects (dictionaries or note-property objects), and arrays/lists nested up to 32 JSON containers. Convert other types explicitly. Unsupported types, cycles, invalid keys, and over-quota saves fail without changing the previous value. JSON object names are serialized in ordinal order.
+- A script reads its own staged changes. The harness commits the entire update only after the script succeeds and its result fits; timeout, cancellation, user redirection, or PowerShell errors in a script with staged changes discard the update. A handled nested failure returned as data does not by itself fail the script. A stale writer gets `STATE_CONFLICT`; reread state before retrying, and don't replay external effects automatically. Files, provider requests, and other external effects are **not** rolled back.
+- State lives in the current harness invocation, including continued tasks. It is written only with an existing context save (raw, pruned, summary, or opt-in recovery); there is no additional state file or automatic save. `-ContextPath` starts an independent branch from the saved state. Mutating a child does not mutate its parent or siblings. Export paths retain the normal explicit replacement behavior; use different paths for concurrent branches. `Off` cannot access state but preserves inherited state on re-export. Without a context export, state ends when the harness exits.
+- State is **not a secret store**. Exported state is plaintext in `codeModeState`; delete the snapshots you no longer want to retain. Removing a key does not erase prior exports. The harness does not automatically include state values in logs, conversation history, or summary requests. Values embedded in code or explicitly returned, logged, or sent to a decision provider still travel on those paths. Invalid state in a snapshot fails resume with repair/discard instructions.
+
+### Classify, filter, and save
+
+Start with an authorized general decision package and a credential configured locally (see [Decision tools](../DecisionTools.md#general-decisions)):
+
+```powershell
+Invoke-AgentHarness 'Use CodeMode to filter synthetic tickets by topic and save the matches' `
+    -CodeMode Only -DecisionConfigPath ./Config/decision.json -SaveContextPath ./ticket-context.json
+```
+
+Example code inside the runspace (use synthetic, non-sensitive evidence):
+
+```powershell
+$tickets = @(
+    @{ id = 'A'; text = 'Where is the invoice?' },
+    @{ id = 'B'; text = 'How do I change the theme?' }
+)
+$questions = @{}
+foreach ($ticket in $tickets) {
+    $questions[$ticket.id] = @{
+        type = 'noul'; instructions = "Is ticket $($ticket.id) about billing?"
+        criteria = @{ 'true' = 'Invoices or payments'; 'false' = 'Other subjects' }
+    }
+}
+$r = Invoke-AgentDecision -Name decision -Arguments @{ state = $tickets; questions = $questions }
+if (-not $r.ok) { Write-AgentResult $r.error; return }
+$matches = @(foreach ($ticket in $tickets) {
+    $answer = $r.data.Answers[$ticket.id]
+    if ($answer.type -ceq 'noul' -and $answer.noul -ge 0.85) { $ticket.id }
+})
+Save-AgentState -Key 'billing.matches' -Value $matches
+Write-AgentResult $matches
+```
+
+Later scripts can use `(Get-AgentState billing.matches).value`; resume from `-ContextPath ./ticket-context.json` to continue from a saved snapshot.
+
+- `Invoke-AgentDecision -Name <exact tool name> -Arguments @{ state = ...; questions = ...; attachments = @(...) }` is installed only when at least one authorized built-in `questions` package has a configured credential. The name selects its active profile; there is no automatic model fallback or generic chat endpoint. Use `Get-AgentTool` for the exact schema. Screen and custom decision handlers still use `Invoke-AgentTool` with their existing semantics.
+- The question helper and nested `Invoke-AgentTool` calls to the same built-in question tool both require separate approval unless `-YOLO` is enabled. Approval identifies the destination, text/JSON evidence and questions, and any image paths whose contents will be sent. No chat history or stored state is added implicitly. Direct decision tools in `On` retain their existing approval policy.
+- The result is a nested envelope, with normalized answers (including refusal where supported), model metadata, and usage in `data`. Errors include `INVALID_ARGUMENT`, `DECISION_UNAVAILABLE`, `DECISION_FAILED`, `APPROVAL_DENIED`, `POLICY_DENIED`, and `TIMEOUT`. The shared HTTP service caps connection timeouts, read timeouts where supported, and retry delays against the remaining CodeMode deadline. Requests run on the host thread; a blocking network operation may still return late, in which case the reply is discarded. The harness cannot retract a request already sent.
+- `-PassThru` on a CodeMode run includes `CodeModeDecisionUsage`, one record per valid decision response even if the script later fails. It is separate from chat token totals. Provider inputs and raw responses are not included in the usage records.

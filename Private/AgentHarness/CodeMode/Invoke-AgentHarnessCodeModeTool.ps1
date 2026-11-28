@@ -52,10 +52,13 @@ function Invoke-AgentHarnessCodeModeTool {
             MaxNestedResultChars = [Math]::Max(65536, $limit * 4)
             Redirected = $false
         })
+    $store = $Context.CodeModeState
+    $transaction = if ($store) { New-AgentHarnessCodeModeStateTransaction -Store $store }
+    $enableDecision = @(Get-AgentHarnessCodeModeDecisionNames -Context $Context).Count -gt 0
     $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
     $iss.LanguageMode = [Management.Automation.PSLanguageMode]::FullLanguage
     $iss.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new('__AgentCodeModeState', $state, 'CodeMode collector', 'ReadOnly'))
-    foreach ($helper in (Get-AgentHarnessCodeModeHelpers).GetEnumerator()) {
+    foreach ($helper in (Get-AgentHarnessCodeModeHelpers -EnableState:($null -ne $transaction) -EnableDecision:$enableDecision).GetEnumerator()) {
         $iss.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($helper.Key, $helper.Value))
     }
 
@@ -73,13 +76,13 @@ function Invoke-AgentHarnessCodeModeTool {
         $output = [Management.Automation.PSDataCollection[psobject]]::new()
         $inputData = [Management.Automation.PSDataCollection[psobject]]::new()
         $inputData.Complete()
-        $async = $ps.BeginInvoke($inputData, $output)
         $deadline = [datetime]::UtcNow.AddSeconds($timeout)
         $state.DeadlineUtc = $deadline
+        $async = $ps.BeginInvoke($inputData, $output)
         $handles = [Threading.WaitHandle[]]@($async.AsyncWaitHandle, $state.Wake)
         while ([Threading.WaitHandle]::WaitAny($handles, 100) -ne 0) {
             Write-AgentHarnessCodeModeProgress -State $state -Context $Context
-            Invoke-AgentHarnessCodeModeBridge -State $state -Context $Context
+            Invoke-AgentHarnessCodeModeBridge -State $state -Context $Context -Transaction $transaction
             if ([datetime]::UtcNow -ge $deadline) {
                 $status = 'timed_out'
                 $stop = $ps.BeginStop($null, $null)
@@ -87,6 +90,8 @@ function Invoke-AgentHarnessCodeModeTool {
                 break
             }
         }
+        # A completion observed after the deadline (e.g. after a slow host request) must not commit state.
+        if ([datetime]::UtcNow -ge $deadline) { $status = 'timed_out' }
         Write-AgentHarnessCodeModeProgress -State $state -Context $Context
         $state.Closed = $true
         Invoke-AgentHarnessCodeModeBridge -State $state -Context $Context -Cancel -CancelCode $(if ($status -eq 'timed_out') { 'TIMEOUT' } else { 'CANCELLED' })
@@ -104,7 +109,7 @@ function Invoke-AgentHarnessCodeModeTool {
                 $inner = $_.Exception
                 while ($inner -is [Management.Automation.MethodInvocationException] -and $inner.InnerException) { $inner = $inner.InnerException }
                 $errorInfo = [ordered]@{ code = 'SCRIPT_FAILED'; message = $inner.Message; retryable = $false }
-                if ($inner.Message -match '^(SERIALIZATION_FAILED|BUDGET_EXCEEDED): (.*)$') {
+                if ($inner.Message -match '^(SERIALIZATION_FAILED|BUDGET_EXCEEDED|STATE_INVALID_KEY|STATE_INVALID_VALUE|STATE_QUOTA_EXCEEDED|STATE_UNAVAILABLE): (.*)$') {
                     # Helper-raised failures carry their own stable code; helper line numbers are not script lines.
                     $errorInfo.code = $Matches[1]; $errorInfo.message = $Matches[2]
                 }
@@ -113,9 +118,19 @@ function Invoke-AgentHarnessCodeModeTool {
                 }
             }
         }
+        if ($status -eq 'completed' -and $transaction.Dirty -and ($ps.Streams.Error.Count -or $state.Redirected)) {
+            $status = 'failed'
+            $errorInfo = [ordered]@{ code = 'STATE_ROLLED_BACK'; message = 'The script emitted errors or received user guidance. Staged state changes were discarded.'; retryable = $false }
+        }
         $timer.Stop()
-        Format-AgentHarnessCodeModeResult -Status $status -ErrorInfo $errorInfo -DurationMs $timer.ElapsedMilliseconds `
-            -State $state -Output $output -Streams $ps.Streams -Limit $limit
+        $succeeded = $false
+        $render = @{ DurationMs = $timer.ElapsedMilliseconds; State = $state; Output = $output; Streams = $ps.Streams; Limit = $limit }
+        $result = Format-AgentHarnessCodeModeResult @render -Status $status -ErrorInfo $errorInfo -Succeeded ([ref]$succeeded)
+        if ($succeeded -and $transaction.Dirty) {
+            $commitError = Complete-AgentHarnessCodeModeStateCommit -Store $store -Transaction $transaction
+            if ($commitError) { return Format-AgentHarnessCodeModeResult @render -Status failed -ErrorInfo $commitError }
+        }
+        $result
     }
     finally {
         $state.Closed = $true

@@ -1,14 +1,25 @@
 function Invoke-DecisionModelRequest {
     param(
         [string]$Uri, [string]$ApiKey, [string]$Json,
-        [int]$TimeoutSec, [int]$MaxRetries, [scriptblock]$Log
+        [int]$TimeoutSec, [int]$MaxRetries, [scriptblock]$Log, [datetime]$DeadlineUtc = [datetime]::MaxValue
     )
 
     $headers = @{ Authorization = "Bearer $ApiKey" }
+    $bounded = $PSBoundParameters.ContainsKey('DeadlineUtc')
+    # Newer web cmdlets separate connection and read timeouts. PowerShell 7.0 only has TimeoutSec.
+    $hasReadTimeout = $bounded -and (Get-Command Invoke-WebRequest).Parameters.ContainsKey('OperationTimeoutSeconds')
     for ($attempt = 0; $attempt -le $MaxRetries; $attempt++) {
+        $requestTimeout = $TimeoutSec
+        if ($bounded) {
+            $seconds = [Math]::Floor(($DeadlineUtc - [datetime]::UtcNow).TotalSeconds)
+            if ($seconds -lt 1) { throw [TimeoutException]::new('Not enough time remains for a decision request.') }
+            $requestTimeout = [int][Math]::Min($TimeoutSec, $seconds)
+        }
+        $timeouts = @{ TimeoutSec = $requestTimeout }
+        if ($hasReadTimeout) { $timeouts.OperationTimeoutSeconds = $requestTimeout }
         try {
             $http = Invoke-WebRequest -Method Post -Uri $Uri -Headers $headers -Body $Json `
-                -ContentType 'application/json; charset=utf-8' -TimeoutSec $TimeoutSec -ErrorAction Stop
+                -ContentType 'application/json; charset=utf-8' @timeouts -ErrorAction Stop
             # Hashtable parsing preserves case-sensitive JSON keys, unlike PSCustomObject parsing.
             # Reject array roots before conversion can unwrap a one-item array into an object.
             if (-not ([string]$http.Content).TrimStart().StartsWith('{', [StringComparison]::Ordinal)) {
@@ -25,6 +36,15 @@ function Invoke-DecisionModelRequest {
             return $response
         }
         catch {
+            if ($bounded) {
+                for ($cause = $_.Exception; $null -ne $cause; $cause = $cause.InnerException) {
+                    if ($cause -is [Management.Automation.PipelineStoppedException]) { throw }
+                    if ($cause -is [TimeoutException] -or $cause -is [OperationCanceledException] -or
+                        ($cause -is [Net.WebException] -and $cause.Status -eq [Net.WebExceptionStatus]::Timeout)) {
+                        throw [TimeoutException]::new('The decision request timed out.')
+                    }
+                }
+            }
             $status = 0
             $retryAfter = $null
             if ($_.Exception.Data.Contains('Status')) { $status = [int]$_.Exception.Data['Status'] }
@@ -40,9 +60,11 @@ function Invoke-DecisionModelRequest {
             if (($status -eq 429 -or ($status -ge 500 -and $status -le 599)) -and $attempt -lt $MaxRetries) {
                 $delay = if ($null -ne $retryAfter) { [int][Math]::Ceiling([Math]::Clamp($retryAfter, 0, 30)) }
                 else { [int][Math]::Min([Math]::Pow(2, $attempt + 1), 30) }
-                & $Log "HTTP $status; retrying decision request in ${delay}s." 'Yellow'
-                Start-Sleep -Seconds $delay
-                continue
+                if (-not $bounded -or ($DeadlineUtc - [datetime]::UtcNow).TotalSeconds -ge ($delay + 1)) {
+                    & $Log "HTTP $status; retrying decision request in ${delay}s." 'Yellow'
+                    Start-Sleep -Seconds $delay
+                    continue
+                }
             }
             # Upstream exceptions/bodies can echo credentials or state. Do not include them.
             $reason = switch ($status) {

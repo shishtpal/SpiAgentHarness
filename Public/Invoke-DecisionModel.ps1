@@ -87,17 +87,8 @@ function Invoke-DecisionModel {
         & $writeLogMessage -Message $Text -Color $Color -NoTimestamp -Silent:$Quiet
     }.GetNewClosure()
     & $log "Decision model: [$Provider] $Model" 'Cyan'
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    try {
-        $response = Invoke-DecisionModelRequest -Uri $config.Uri -ApiKey $config.ApiKey -Json $request.Json `
-            -TimeoutSec $TimeoutSec -MaxRetries $MaxRetries -Log $log
-    }
-    finally { $timer.Stop() }
-    $normalized = ConvertFrom-DecisionModelProtocolResponse -Response $response -Questions $request.Questions -Protocol $Protocol
-    $result = ConvertFrom-DecisionModelResponse -Response $normalized -Questions $request.Questions `
-        -RequestedModel $Model -Provider $Provider -ElapsedMilliseconds $timer.Elapsed.TotalMilliseconds `
-        -AllowMissingProbabilities:($Protocol -ne 'openrouter') -AllowRefusal:($Protocol -ne 'openrouter')
-    $result.RawResponse = $response
+    $result = Invoke-DecisionModelPreparedRequest -Request $request -Connection $config -Provider $Provider -Model $Model `
+        -Protocol $Protocol -TimeoutSec $TimeoutSec -MaxRetries $MaxRetries -Log $log
     & $log ("Decision request completed in {0:N0} ms." -f $result.ElapsedMilliseconds) 'DarkGray'
     if ($outPath) {
         # The request already succeeded (and may have cost credits); warn and still return the result.

@@ -123,3 +123,8 @@ Assert-Harness (@(Get-HarnessRequests)[0].Body.tools.function.name -notcontains 
 
 # Phase 03: discovery, Only exposure and config precedence.
 . (Join-Path $PSScriptRoot 'AgentHarness.CodeModeDiscovery.Tests.ps1')
+
+# Phase 04: transactional state, context persistence and typed decisions.
+. (Join-Path $PSScriptRoot 'AgentHarness.CodeModeState.Tests.ps1')
+. (Join-Path $PSScriptRoot 'AgentHarness.CodeModeStateContext.Tests.ps1')
+. (Join-Path $PSScriptRoot 'AgentHarness.CodeModeDecision.Tests.ps1')

@@ -1,10 +1,10 @@
 function ConvertFrom-AgentHarnessContextJson {
-    param([string]$Json)
+    param([string]$Json, [int]$MaxDepth = 32)
 
     # ConvertFrom-Json on older PowerShell versions coerces ISO-looking text to dates.
     # System.Text.Json is bundled with PowerShell 7's .NET runtime and preserves text.
     $options = [System.Text.Json.JsonDocumentOptions]::new()
-    $options.MaxDepth = 32
+    $options.MaxDepth = $MaxDepth
     $document = [System.Text.Json.JsonDocument]::Parse($Json, $options)
     try { ConvertFrom-AgentHarnessContextElement -Element $document.RootElement }
     finally { $document.Dispose() }

@@ -1,3 +1,9 @@
 Objective: Phase 03 of native PowerShell CodeMode (deferred discovery and Off/On/Only exposure). Production code, docs and tests are in place. Focused CodeMode (273), module integration (21), and decision (552) checks passed on PowerShell 7.6.9. Details: Docs/CodeMode/PROGRESS.md.
 Constraints: one phase at a time; no commits/pushes; do not stage or unstage.
-Phase 03 complete. Full harness regression passed 2,484 checks with a 900-second deadline after an earlier timeout; staged and unstaged diff checks passed. No live provider tests or PowerShell 7.0 runtime verification. Next: user review. Phase 04 not started.
+Phase 03 complete: full regression 2,484 checks, diff checks clean. No live provider tests or PowerShell 7.0 runtime verification.
+
+Current objective: Phase 04 only. Audit found per-harness session IDs, new branch IDs on `-ContextPath`, and explicit atomic context exports. Reuse these for committed state, with a host-only transaction per CodeMode script. Use only authorized configured question decision tools with nested approval, the existing protocol adapters and deadline-bound requests. No Git index operations.
+
+Phase 04 complete. Added transactional session state, context-snapshot fork/resume, and typed decision requests with separate approval and usage tracking. Decision tests from completed agent `782e7e24f4424e52b8ba26a38274d738` are integrated. Fixed leaked scoped mocks in the Python and CodeMode decision test fixtures.
+
+Verified on pwsh 7.6.9: focused CodeMode 371, full harness 2,582, module integration 21, standalone decision 556, focused Python 268. Python followed by CodeMode in one fixture passed 444 checks; classify/filter docs example passed with a mock. Diff and format checks clean. No live provider or PowerShell 7.0 testing; synchronous I/O can still return late. Details: `Docs/CodeMode/PROGRESS.md`. Next: user review; Phase 05 not started.
