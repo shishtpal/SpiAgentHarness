@@ -204,6 +204,8 @@
     Off (default) or On. On exposes the codemode tool, which runs approved raw
     PowerShell in a fresh dedicated runspace. It is omitted unless both write and
     shell tools are allowed. Trusted execution with host privileges; NOT sandboxed.
+    Scripts can call registered tools with Invoke-AgentTool; nested calls keep
+    their own approval prompts.
     See Docs/CodeMode/README.md.
 
 .EXAMPLE
@@ -485,6 +487,8 @@ function Invoke-AgentHarness {
     $toolTable = Get-AgentHarnessToolTable -Tools $Tools -NoBuiltinTools:$NoBuiltinTools `
         -AllowWrite:$AllowWrite -AllowShell:($AllowShell -and -not $NoShellTool) -AllowSubAgents:(-not $NoSubAgents) -AllowSkills:(-not $NoSkills) -DecisionState $ctx.DecisionState `
         -AllowCodeMode:($CodeMode -eq 'On')
+    # The CodeMode bridge resolves nested calls through this same per-session registry (including MCP tools added below).
+    if ($CodeMode -eq 'On') { $ctx.CodeModeToolTable = $toolTable }
 
     $mcpConnections = [Collections.Generic.List[hashtable]]::new()
     try {

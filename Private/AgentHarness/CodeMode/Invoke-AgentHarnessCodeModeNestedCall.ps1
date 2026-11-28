@@ -1,0 +1,67 @@
+function Invoke-AgentHarnessCodeModeNestedCall {
+    # Host-thread side of Invoke-AgentTool: policy, budget, schema validation, then the existing dispatcher.
+    # Returns a normalized envelope as an ordered dictionary.
+    param([string]$Id, [string]$Name, [string]$ArgumentsJson, [hashtable]$State, [hashtable]$Context)
+
+    $envelope = [ordered]@{ ok = $false; tool = $Name; call_id = $Id; data = $null; error = $null; truncated = $false }
+    $fail = {
+        param($code, $message, $retryable = $false)
+        $envelope.error = [ordered]@{ code = $code; message = $message; retryable = [bool]$retryable }
+        $envelope
+    }
+
+    # Every attempt counts, including denied and invalid ones.
+    $State.ToolCalls++
+    if ($State.ToolCalls -gt $State.MaxToolCalls) { return & $fail 'BUDGET_EXCEEDED' "This execution exceeded $($State.MaxToolCalls) nested tool calls; the tool was not run." }
+    if ([datetime]::UtcNow -ge $State.DeadlineUtc) { return & $fail 'TIMEOUT' 'The CodeMode deadline passed before dispatch; the tool was not run.' }
+    if ($Context.CodeMode -ne 'On' -or -not $Context.AllowShell -or -not $Context.AllowWrite) { return & $fail 'POLICY_DENIED' 'CodeMode is no longer permitted; the tool was not run.' }
+    if ($State.Redirected) { return & $fail 'APPROVAL_DENIED' 'The user supplied guidance at an earlier approval prompt; remaining nested calls are skipped.' }
+    $toolTable = $Context.CodeModeToolTable
+    if ([string]::IsNullOrWhiteSpace($Name)) { return & $fail 'INVALID_ARGUMENT' 'Name must be a nonblank registered tool name.' }
+    # Names are exact: the registry dictionary itself compares keys case-insensitively.
+    $tool = if ($toolTable -and @($toolTable.Keys) -ccontains $Name) { $toolTable[$Name] } else { $null }
+    if ($Name -ceq 'codemode' -or ($tool -and $tool.CodeModeTool)) { return & $fail 'RECURSION_DENIED' 'CodeMode cannot invoke codemode recursively.' }
+    if (-not $tool) { return & $fail 'TOOL_NOT_FOUND' "Unknown tool '$Name'. Names are exact and case-sensitive." }
+
+    try { $arguments = ConvertFrom-Json -InputObject $ArgumentsJson -AsHashtable -NoEnumerate -ErrorAction Stop }
+    catch { $arguments = $null }
+    if ($arguments -isnot [hashtable]) { return & $fail 'INVALID_ARGUMENT' 'Arguments must be a hashtable (JSON object).' }
+    $schemaError = Test-AgentHarnessCodeModeArguments -Json $ArgumentsJson -Arguments $arguments -Schema $tool.Parameters
+    if ($schemaError) { return & $fail 'INVALID_ARGUMENT' $schemaError }
+
+    # Reuse the existing dispatcher: tool scripts keep their own approval prompts and output conventions.
+    $call = @{ id = "codemode_$Id"; type = 'function'; function = @{ name = $Name; arguments = $ArgumentsJson } }
+    $priorMedia = $Context._PendingToolMedia
+    try {
+        $message = Invoke-AgentHarnessToolCall -Call $call -ToolTable $toolTable -Context $Context -MaxOutputChars $State.MaxNestedResultChars
+    }
+    catch { return & $fail 'TOOL_FAILED' "Dispatcher failed: $($_.Exception.Message)" }
+    finally {
+        if ($Context.ApprovalFeedback) { $State.Redirected = $true }
+    }
+    $mediaOmitted = $false
+    if (-not [object]::ReferenceEquals($Context._PendingToolMedia, $priorMedia)) {
+        # Nested media cannot be attached to the single outer result; keep only the placeholder text.
+        $Context._PendingToolMedia = $priorMedia
+        $mediaOmitted = $true
+    }
+
+    $content = [string]$message.content
+    $envelope.truncated = $content -match '\n\.\.\.\[truncated \d+ chars\]$'
+    if ($content -like 'ERROR:*' -or $content -like 'Denied:*') {
+        $text = ($content -replace '^(ERROR|Denied):\s*', '').Trim()
+        $code = if ($content -like 'Denied:*' -or $text -match '^the user denied\b') { 'APPROVAL_DENIED' } else { 'TOOL_FAILED' }
+        if ($State.Redirected) { $code = 'APPROVAL_DENIED' }
+        return & $fail $code (Limit-AgentHarnessText -Text $text -Max 2000)
+    }
+    $envelope.ok = $true
+    $data = $content
+    $trimmed = $content.Trim()
+    if (-not $envelope.truncated -and ($trimmed.StartsWith('{') -or $trimmed.StartsWith('['))) {
+        # Structured tool output is returned as data rather than as JSON text.
+        try { $data = ConvertFrom-Json -InputObject $trimmed -AsHashtable -NoEnumerate -Depth 100 -ErrorAction Stop } catch { $data = $content }
+    }
+    $envelope.data = $data
+    if ($mediaOmitted) { $envelope.media_omitted = $true }
+    $envelope
+}

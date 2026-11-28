@@ -1,4 +1,4 @@
-# CodeMode Phase 01: isolated fixture, fresh runspaces and mocked providers. No live requests.
+# CodeMode Phases 01-02: isolated fixture, fresh runspaces and mocked providers. No live requests.
 function Invoke-CodeModeFixture {
     param([hashtable]$Arguments, [hashtable]$Context = $codeModeContext)
     $json = ConvertTo-Json -InputObject $Arguments -Depth 10 -Compress
@@ -117,3 +117,6 @@ Assert-Harness ($requests.Count -eq 2 -and $requests[0].Body.tools.function.name
 Set-HarnessResponses @((New-HarnessResponse 'done'))
 $null = Invoke-AgentHarness 'noshell' @e2e -CodeMode On -NoShellTool
 Assert-Harness (@(Get-HarnessRequests)[0].Body.tools.function.name -notcontains 'codemode') 'NoShellTool omits codemode even when On'
+
+# Phase 02: Invoke-AgentTool bridge.
+. (Join-Path $PSScriptRoot 'AgentHarness.CodeModeBridge.Tests.ps1')

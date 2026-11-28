@@ -24,9 +24,9 @@ Suggested first prompt:
 
 These are implementation specifications, not source patches. The actual private implementation files were not available for inspection when drafting this pack; proposed names are provisional. The local coding agent must verify public parameters, dispatcher signatures, session storage, test framework and provider adapters. No runtime tests were performed for these PRDs. Raw PowerShell is trusted-code execution, not a security sandbox. Runspace isolation is session-state isolation only.
 
-## Phase 01 usage
+## Phase 01-02 usage
 
-Status: Phase 01 implemented (see `PROGRESS.md`). Later helpers (`Invoke-AgentTool`, discovery, state, decisions, `Only` mode) are not available yet.
+Status: Phases 01 and 02 implemented (see `PROGRESS.md`). Later helpers (discovery, `Invoke-AgentTools`, state, decisions, `Only` mode) are not available yet.
 
 ```powershell
 Invoke-AgentHarness 'Summarize file sizes here' -CodeMode On
@@ -44,3 +44,18 @@ Semantics:
 - Result envelope (JSON): `ok`, `status` (`completed`, `failed`, `timed_out`), `error`, `duration_ms`, `results`, `output` (incidental pipeline output as text), `errors`, `warnings`, `information` (includes `Write-Host`), `truncated`. Streams keep at most 20 items each. When the envelope exceeds `-MaxToolOutputChars`, diagnostics are reduced first, then results are dropped with `BUDGET_EXCEEDED`; the JSON stays valid.
 - Timeout: the host polls asynchronously and calls `Stop` at the deadline. PowerShell loops and cmdlets stop cooperatively (`TIMEOUT`, "stopped cooperatively"). Blocking .NET or native calls (for example `[Threading.Thread]::Sleep`) may not stop; after a 2 second grace period the runspace is abandoned (closed asynchronously, not disposed) and the message says so. Such work is not forcibly terminated.
 - Scripts are never retried or replayed automatically. Side effects are not rolled back.
+
+## Phase 02: calling tools from scripts
+
+```powershell
+$r = Invoke-AgentTool -Name read_file -Arguments @{ path = 'README.md'; max_lines = 20 }
+if ($r.ok) { Write-AgentResult $r.data } else { Write-AgentResult $r.error }
+$m = Invoke-AgentTool mcp_fixture_echo @{ text = 'hi' }   # MCP tools use their registered (mcp_<server>_<tool>) names
+```
+
+- `Invoke-AgentTool [-Name] <exact registered name> [[-Arguments] <hashtable>]` returns `{ok, tool, call_id, data, error, truncated}` (plus `media_omitted` when applicable). It never throws for tool failures; `error` is `{code, message, retryable}`.
+- Names resolve case-sensitively through the same per-session tool table the model sees (built-in, custom `-Tools` and connected MCP tools). Arguments are copied as JSON and validated against the tool's JSON schema (required keys, nested types, `additionalProperties`); schemas that cannot be compiled fall back to required/unknown-key checks.
+- Execution is sequential on the host thread through the existing dispatcher `Invoke-AgentHarnessToolCall`, so each tool keeps its own approval prompt, YOLO behavior, MCP redaction and output limit. Approving the outer script does not approve nested gated tools. If the user types guidance at a nested prompt, the remaining nested calls return `APPROVAL_DENIED` and the guidance reaches the agent after the outer result.
+- MCP calls reuse the already open session; nothing reconnects. Text tool output is returned as `data`; output that is a JSON object or array is parsed into structured `data`. Nested images/media are not attached (`media_omitted: true`, placeholder text in `data`).
+- Error codes: `TOOL_NOT_FOUND`, `INVALID_ARGUMENT`, `RECURSION_DENIED` (`codemode` cannot call itself; sub-agents never receive CodeMode), `BUDGET_EXCEEDED` (more than 100 attempts per execution; denied and invalid attempts count), `APPROVAL_DENIED`, `TOOL_FAILED` (tool `ERROR:` result or exception), `TIMEOUT`/`CANCELLED` (deadline or shutdown; queued requests are not dispatched and late responses are discarded), `POLICY_DENIED`.
+- Nested calls are internal: the provider sees one `codemode` tool result; the envelope reports the attempt count as `tool_calls`. Time spent waiting at a nested approval prompt counts against the script deadline.

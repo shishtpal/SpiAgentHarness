@@ -1,5 +1,5 @@
 function Invoke-AgentHarnessCodeModeTool {
-    # Phase 01 CodeMode: run approved raw PowerShell in a fresh, dedicated runspace.
+    # CodeMode: run approved raw PowerShell in a fresh, dedicated runspace; nested tool calls use the host bridge.
     # This is trusted execution with host-account privileges, not a sandbox.
     param([hashtable]$Arguments, [hashtable]$Context)
 
@@ -42,6 +42,15 @@ function Invoke-AgentHarnessCodeModeTool {
             ResultChars = 0
             MaxResultChars = [Math]::Max(65536, $limit * 4)
             Progress = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+            # Phase 02 tool bridge: plain-data requests drained by this (owner) thread.
+            Requests = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+            Wake = [Threading.AutoResetEvent]::new($false)
+            Closed = $false
+            DeadlineUtc = [datetime]::UtcNow.AddSeconds($timeout)
+            ToolCalls = 0
+            MaxToolCalls = 100
+            MaxNestedResultChars = [Math]::Max(65536, $limit * 4)
+            Redirected = $false
         })
     $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
     $iss.LanguageMode = [Management.Automation.PSLanguageMode]::FullLanguage
@@ -66,8 +75,11 @@ function Invoke-AgentHarnessCodeModeTool {
         $inputData.Complete()
         $async = $ps.BeginInvoke($inputData, $output)
         $deadline = [datetime]::UtcNow.AddSeconds($timeout)
-        while (-not $async.AsyncWaitHandle.WaitOne(100)) {
+        $state.DeadlineUtc = $deadline
+        $handles = [Threading.WaitHandle[]]@($async.AsyncWaitHandle, $state.Wake)
+        while ([Threading.WaitHandle]::WaitAny($handles, 100) -ne 0) {
             Write-AgentHarnessCodeModeProgress -State $state -Context $Context
+            Invoke-AgentHarnessCodeModeBridge -State $state -Context $Context
             if ([datetime]::UtcNow -ge $deadline) {
                 $status = 'timed_out'
                 $stop = $ps.BeginStop($null, $null)
@@ -76,6 +88,8 @@ function Invoke-AgentHarnessCodeModeTool {
             }
         }
         Write-AgentHarnessCodeModeProgress -State $state -Context $Context
+        $state.Closed = $true
+        Invoke-AgentHarnessCodeModeBridge -State $state -Context $Context -Cancel -CancelCode $(if ($status -eq 'timed_out') { 'TIMEOUT' } else { 'CANCELLED' })
         if ($status -eq 'timed_out') {
             $message = if ($abandoned) {
                 "Script exceeded ${timeout}s and did not stop cooperatively; the runspace was abandoned and may keep running until its current .NET or native call returns."
@@ -104,6 +118,9 @@ function Invoke-AgentHarnessCodeModeTool {
             -State $state -Output $output -Streams $ps.Streams -Limit $limit
     }
     finally {
+        $state.Closed = $true
+        try { Invoke-AgentHarnessCodeModeBridge -State $state -Context $Context -Cancel } catch { }
+        if (-not $abandoned) { $state.Wake.Dispose() }
         if (-not $abandoned) {
             if ($null -ne $ps) { $ps.Dispose() }
             if ($null -ne $runspace) { $runspace.Dispose() }

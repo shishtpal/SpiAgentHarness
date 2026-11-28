@@ -42,6 +42,8 @@ function Format-AgentHarnessCodeModeResult {
         information = & $limitStream @($Streams.Information | ForEach-Object { $_.MessageData })
         truncated   = $false
     }
+    # Nested bridge calls are internal telemetry; report only the attempt count.
+    if ($State.ToolCalls) { $envelope.tool_calls = [int]$State.ToolCalls }
     $text = ConvertTo-Json -InputObject $envelope -Depth 100 -Compress
     if ($text.Length -le $Limit) { return $text }
 

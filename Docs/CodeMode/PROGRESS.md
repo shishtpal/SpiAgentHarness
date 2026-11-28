@@ -15,7 +15,7 @@ Actual source mapping:
 | Phase | Status | Tests / evidence | Decisions / blockers |
 |---|---|---|---|
 | 01 | Implemented | `-CodeModeOnly`: 218 checks passed (includes fixture import checks); full suites pass (21 / 2429 / 545) | See Phase 01 notes |
-| 02 | Not started | — | — |
+| 02 | Implemented | `-CodeModeOnly`: 243 checks passed (25 new bridge checks); full suites pass (21 / 2454 / 549) | See Phase 02 notes |
 | 03 | Not started | — | — |
 | 04 | Not started | — | — |
 | 05 | Not started | — | — |
@@ -52,6 +52,47 @@ Limitations:
 - Blocking .NET/native calls cannot be forcibly stopped. The runspace is abandoned after a 2s grace and may linger until the call returns (Phase 05).
 - On PowerShell 7.0, `ConvertTo-Json` may not warn on depth overflow, so silent truncation is possible there. It is detected on 7.1+.
 - Host Ctrl+C during execution disposes the pipeline in `finally`. A stuck native call may delay that.
-- No tool bridge, discovery, state or decisions yet (Phases 02-04).
+- No discovery, state or decisions yet (Phases 03-04). The tool bridge was added in Phase 02.
 
 Manual verification: run `Invoke-AgentHarness 'Use codemode to sum 1..10' -CodeMode On` with a model, approve the prompt, and confirm one tool result envelope.
+
+## Phase 02 notes
+
+Changed files:
+- New: `Private/AgentHarness/CodeMode/Invoke-AgentHarnessCodeModeBridge.ps1` (host-thread queue pump), `Complete-AgentHarnessCodeModeRequest.ps1` (single completion), `Invoke-AgentHarnessCodeModeNestedCall.ps1` (policy, budget, schema, dispatcher reuse, envelope mapping), `Test-AgentHarnessCodeModeArguments.ps1` (schema validation); `Tests/AgentHarness.CodeModeBridge.Tests.ps1` (dot-sourced from `AgentHarness.CodeMode.Tests.ps1`).
+- Modified: `Invoke-AgentHarnessCodeModeTool.ps1` (bridge state, `WaitAny` on completion/wake handles, pump, shutdown cancellation), `Get-AgentHarnessCodeModeHelpers.ps1` (`Invoke-AgentTool`), `Format-AgentHarnessCodeModeResult.ps1` (`tool_calls` only when > 0, so Phase 01 envelopes are unchanged), `Get-AgentHarnessCodeModeTools.ps1` (description, `CodeModeTool` marker), `Public/Invoke-AgentHarness.ps1` (`$ctx.CodeModeToolTable` only when On; help), `Docs/Invoke-AgentHarness.md`, `Docs/CodeMode/README.md`, this file.
+
+API: runspace helper `Invoke-AgentTool [-Name] <string> [[-Arguments] <hashtable>]` -> `{ok, tool, call_id, data, error:{code,message,retryable}, truncated[, media_omitted]}`.
+
+Decisions:
+- Registry: no new registry. The bridge resolves names in the same `$toolTable` object (built-ins, `-Tools`, and MCP tools added after construction) via `$ctx.CodeModeToolTable`. Names are matched case-sensitively, although the table itself is case-insensitive.
+- Dispatch: the existing `Invoke-AgentHarnessToolCall` with a synthetic `codemode_<id>` call id. Its message is never added to the conversation, so there are no orphan provider tool messages. Tool scripts keep their own `Confirm-AgentHarnessAction`/YOLO, MCP redaction and `ERROR:` conventions. The per-result transport limit is max(65536, 4 x MaxToolOutputChars); the outer envelope applies the model-facing limit.
+- Threading: the worker serializes arguments to JSON and enqueues a synchronized hashtable of plain data plus a `ManualResetEventSlim`, then signals an `AutoResetEvent`. The host waits on `WaitAny(completion, wake)` and drains the `ConcurrentQueue` on its own thread. Only strings cross the boundary; no scriptblocks are executed cross-runspace. Completion is under a `Monitor` lock with `Done`/`Abandoned` flags, which prevents double completion and rejects late responses. The worker waits in 100 ms slices, giving up at deadline+1s or on shutdown (`Closed`). Its `finally` marks the request abandoned even when the pipeline is stopped. At shutdown the host cancels queued requests without dispatching them.
+- Validation: `Test-Json` against the tool's `Parameters` schema (nested types, required, `additionalProperties`). Nested mismatches can return `$false` without an error record, and both cases are treated as invalid. Uncompilable schemas (for example unresolved `$ref`) fall back to required/unknown-key checks rather than blocking MCP tools.
+- Recursion policy: `codemode` (and any tool flagged `CodeModeTool`) returns `RECURSION_DENIED`. Child agents are structurally excluded, because sub-agents never receive CodeMode. `spawn_agent` remains callable with its own approval.
+- Budget: 100 attempts per execution (fixed constant, matching the provisional config). Every bridge attempt counts, including denied, invalid, unknown and recursive ones. Argument types the helper rejects locally (non-hashtable or unserializable) never reach the host and are not counted.
+- Approval guidance typed at a nested prompt sets `Redirected`. Remaining nested calls return `APPROVAL_DENIED`, and `$ctx.ApprovalFeedback` is preserved, so the existing outer loop injects the guidance after the single codemode result.
+- Envelope mapping: an `ERROR:` result maps to `TOOL_FAILED`, unless it is `Denied:` (MCP) or begins with `the user denied`, which map to `APPROVAL_DENIED`. Content that is a JSON object or array is parsed into `data`; other content is a string. Nested multimodal media is not staged (`_PendingToolMedia` is restored), and `media_omitted: true` is returned with the placeholder text.
+
+Acceptance mapping (`Tests/AgentHarness.CodeModeBridge.Tests.ps1`):
+- Fake tool gets validated arguments and returns exact structured data. Three dependent calls happen in one execution, and the handlers run on the host thread.
+- Unknown, case-mismatched, missing/extra/wrong-type/nested-wrong-type arguments, non-hashtable arguments and recursion are rejected with zero handler executions. Tool `ERROR:` results and exceptions map to `TOOL_FAILED`.
+- The budget stops at 100 attempts, with a denied attempt counted.
+- Nested approval prompts separately after outer approval; denial leaves no side-effect file. Guidance skips the remaining nested calls and reaches the outer loop.
+- Nested media is omitted.
+- In-flight nested call past the deadline: no deadlock, a later queued call is never dispatched, and no runspace leaks.
+- Unit tests cover single completion, late-response rejection and shutdown cancellation. A worker throw after nested calls keeps partial results.
+- End to end with the mocked provider and the fixture MCP server: `read_file`, two MCP `echo` calls (same server pid, sequential call counter), MCP `isError` -> `TOOL_FAILED`, and an MCP unsupported-content and structuredContent text all run through one outer call. The run makes exactly two provider requests, one tool message with the matching id, and one MCP `initialize`.
+- Provider compatibility: nested calls never produce provider messages, and the outer result is the unchanged `codemode` tool message, so provider serialization is untouched. It was verified on the OpenAI-compatible mock path only.
+
+Test results (local run, PowerShell 7.6.9):
+- `Tests/Invoke-AgentHarness.Tests.ps1 -CodeModeOnly`: exit 0, 243 checks passed.
+- `Tests/Invoke-ModuleIntegration.Tests.ps1`: exit 0, 21 checks. `Tests/Invoke-AgentHarness.Tests.ps1` (full): exit 0, 2454 checks. `Tests/Invoke-DecisionModel.Tests.ps1`: exit 0, 549 checks.
+- `git diff --check`: clean.
+
+Limitations:
+- Nested calls are sequential (parallelism is Phase 05). Time spent at a nested approval prompt counts against the script deadline, and a nested tool that is already running on the host thread cannot be interrupted. The deadline is enforced before dispatch and after return, and the late response is discarded.
+- Nested media cannot be returned to the model (`Write-AgentImage` is not implemented).
+- Interactive tools (`ask_user`, `show_interactive_menu`) run on the host console like normal calls. They do not deadlock, but they block the script while waiting.
+- JSON-looking text output is parsed into structured `data`. Use `$r.data | ConvertTo-Json` if the raw text is needed.
+- `Test-Json` behavior on PowerShell 7.0 (NJsonSchema) was not tested; only 7.6.9 was.

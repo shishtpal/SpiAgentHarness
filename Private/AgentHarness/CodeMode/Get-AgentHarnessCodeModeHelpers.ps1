@@ -34,6 +34,53 @@ end {
     finally { [System.Threading.Monitor]::Exit($collector.SyncRoot) }
 }
 '@
+        'Invoke-AgentTool' = @'
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true, Position = 0)][string]$Name,
+    [Parameter(Position = 1)][AllowNull()][object]$Arguments
+)
+# Queue a plain-data request for the host thread and wait cancellably for its JSON envelope.
+$bridge = $__AgentCodeModeState
+$id = [guid]::NewGuid().ToString('N')
+$fail = {
+    param($code, $message)
+    [ordered]@{ ok = $false; tool = $Name; call_id = $id; data = $null; error = [ordered]@{ code = $code; message = $message; retryable = $false }; truncated = $false }
+}
+if ($null -eq $Arguments) { $Arguments = @{} }
+if ($Arguments -isnot [System.Collections.IDictionary]) { return & $fail 'INVALID_ARGUMENT' 'Arguments must be a hashtable.' }
+try { $json = ConvertTo-Json -InputObject $Arguments -Depth 64 -Compress -WarningAction Stop -ErrorAction Stop }
+catch { return & $fail 'INVALID_ARGUMENT' "Arguments could not be converted to JSON: $($_.Exception.Message)" }
+if ($json.Length -gt 1048576) { return & $fail 'INVALID_ARGUMENT' 'Arguments exceed 1,048,576 JSON characters.' }
+$request = [hashtable]::Synchronized(@{
+        Id = $id; Name = $Name; Arguments = $json; Response = $null; Done = $false; Abandoned = $false
+        Signal = [System.Threading.ManualResetEventSlim]::new($false)
+    })
+if ($bridge.Closed) { return & $fail 'CANCELLED' 'The CodeMode execution is shutting down; the tool was not run.' }
+$bridge.Requests.Enqueue($request)
+$null = $bridge.Wake.Set()
+try {
+    while (-not $request.Signal.Wait(100)) {
+        $code = if ($bridge.Closed) { 'CANCELLED' } elseif ([datetime]::UtcNow -ge $bridge.DeadlineUtc.AddSeconds(1)) { 'TIMEOUT' } else { $null }
+        if ($code) {
+            [System.Threading.Monitor]::Enter($request.SyncRoot)
+            try { if (-not $request.Done) { $request.Abandoned = $true } }
+            finally { [System.Threading.Monitor]::Exit($request.SyncRoot) }
+            if ($request.Abandoned) { return & $fail $code 'No host response arrived before the execution ended; the tool may not have run.' }
+        }
+    }
+    ConvertFrom-Json -InputObject $request.Response -AsHashtable -NoEnumerate -Depth 100
+}
+finally {
+    # Also runs when the pipeline is stopped mid-wait: a late host response is then rejected.
+    [System.Threading.Monitor]::Enter($request.SyncRoot)
+    try {
+        if (-not $request.Done) { $request.Abandoned = $true }
+        $request.Signal.Dispose()
+    }
+    finally { [System.Threading.Monitor]::Exit($request.SyncRoot) }
+}
+'@
         'Write-AgentProgress' = @'
 [CmdletBinding()]
 param([Parameter(Mandatory = $true, Position = 0, ValueFromPipeline = $true)][AllowEmptyString()][string]$Message)
