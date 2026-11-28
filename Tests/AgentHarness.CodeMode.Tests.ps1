@@ -120,3 +120,6 @@ Assert-Harness (@(Get-HarnessRequests)[0].Body.tools.function.name -notcontains 
 
 # Phase 02: Invoke-AgentTool bridge.
 . (Join-Path $PSScriptRoot 'AgentHarness.CodeModeBridge.Tests.ps1')
+
+# Phase 03: discovery, Only exposure and config precedence.
+. (Join-Path $PSScriptRoot 'AgentHarness.CodeModeDiscovery.Tests.ps1')

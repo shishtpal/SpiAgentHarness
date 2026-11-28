@@ -17,7 +17,7 @@ function Invoke-AgentHarnessCodeModeBridge {
             try { $skip = $request.Abandoned } finally { [Threading.Monitor]::Exit($request.SyncRoot) }
             if ($skip) { continue } # The worker stopped waiting; never run a tool nobody will observe.
             $envelope = Invoke-AgentHarnessCodeModeNestedCall -Id $id -Name ([string]$request.Name) `
-                -ArgumentsJson ([string]$request.Arguments) -State $State -Context $Context
+                -ArgumentsJson ([string]$request.Arguments) -State $State -Context $Context -Operation ([string]$request.Operation)
         }
         try { $json = ConvertTo-Json -InputObject $envelope -Depth 100 -Compress -WarningAction Stop -ErrorAction Stop }
         catch {
@@ -25,6 +25,12 @@ function Invoke-AgentHarnessCodeModeBridge {
                     ok = $false; tool = [string]$request.Name; call_id = $id; data = $null; truncated = $false
                     error = [ordered]@{ code = 'SERIALIZATION_FAILED'; message = 'The tool result could not be converted to JSON within depth 100.'; retryable = $false }
                 })
+        }
+        if ($request.Operation -eq 'discover' -and $json.Length -gt $State.MaxNestedResultChars) {
+            $json = ConvertTo-Json -Compress -InputObject @{
+                ok = $false; data = $null
+                error = @{ code = 'BUDGET_EXCEEDED'; message = 'Discovery response exceeds the size limit. Request a smaller page or increase MaxToolOutputChars.' }
+            }
         }
         $null = Complete-AgentHarnessCodeModeRequest -Request $request -Response $json
     }

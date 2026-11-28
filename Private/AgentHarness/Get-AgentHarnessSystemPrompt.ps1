@@ -5,7 +5,8 @@ function Get-AgentHarnessSystemPrompt {
         [switch]$NoAgentsFile,
         [hashtable]$SkillState,
         [ValidateSet('Default', 'Codex', 'ClaudeCode', 'OpenCode', 'Kilo', 'Cline')]
-        [string]$AgentProfile = 'Default', [string]$PretendAgent
+        [string]$AgentProfile = 'Default', [string]$PretendAgent,
+        [string]$CodeModeInstructions
     )
 
     $parts = [Collections.Generic.List[string]]::new()
@@ -77,6 +78,7 @@ After changes, inspect the result and run focused checks appropriate to the task
             }
         }
     }
+    if ($CodeModeInstructions) { $parts.Add($CodeModeInstructions) }
     if (-not [string]::IsNullOrWhiteSpace($AdditionalInstructions)) {
         $parts.Add("Additional user instructions:`n$AdditionalInstructions")
     }

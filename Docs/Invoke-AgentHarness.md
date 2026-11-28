@@ -185,7 +185,8 @@ The Kilo and Cline referers and titles match their [Kilo provider source](https:
 | `-McpConfigPath` | module's `mcp.json` | JSON configuration file. Aliases: `-McpConfigFile`, `-McpConfig`. Cannot be combined with `-McpServers`. An explicit server map overrides the shared default. |
 | `-NoBuiltinTools` | off | Do not register the built-in tools. |
 | `-AllowWrite` | on | Enables `write_file`, `edit_file` and the staged file-write workflow. Destination changes require confirmation unless `-YOLO` is active. `-AllowWrite:$false` disables all these tools. |
-| `-CodeMode` | `Off` | `On` exposes the opt-in `codemode` tool (raw PowerShell in a fresh runspace). Omitted unless both write and shell tools are allowed. **Not sandboxed.** See [CodeMode](#codemode-phases-01-02). |
+| `-CodeMode` | `Off` | `On` adds `codemode`; `Only` defers ordinary schemas and retains CodeMode and built-in interaction/stop/abort exceptions. Raw PowerShell is **not sandboxed**. See [CodeMode](#codemode). |
+| `-CodeModeConfigPath` | unset | Explicit JSON file with one `Mode` property; relative to the working directory. An explicit `-CodeMode` overrides a valid file. |
 | `-NoShellTool` | off | Disable `run_powershell`, `start_powershell`, `poll_powershell`, `stop_powershell` and `run_python`. `-AllowShell` remains supported; `-AllowShell:$false` also disables them. **Commands are not sandboxed.** |
 | `-NoSubAgents` | off | Disable `spawn_agent`, `agent_status`, `wait_agent` and `stop_agent`. Children always use this flag to prevent recursive delegation. Disabling shell execution also removes `spawn_agent`. |
 | `-MaxSubAgents` | `3` | Maximum active children launched by this invocation, from 1 to 16. Completed, failed, stopped or interrupted children release their slot. |
@@ -623,7 +624,7 @@ The deadline includes discovery, downloads, dependency setup and execution. Nati
 
 Approval displays the code, requested packages, deadline and permission for uv downloads, including in `-Quiet`; `-YOLO` skips the prompt. `-NoShellTool`, `-AllowShell:$false`, and `-NoBuiltinTools` also remove `run_python`. Read-only child agents cannot use this built-in. Python executes as the current user and has the same filesystem and network access as a normal local process.
 
-### CodeMode (Phases 01-02)
+### CodeMode
 
 `-CodeMode On` adds `codemode` with required `code` and `description` and optional `timeout_seconds` (default 60, clamped to 300). Each call is parsed first (syntax errors never run), approved like shell commands unless `-YOLO`, then executed in a fresh PowerShell 7 runspace in the working directory without profiles. Scripts return data with `Write-AgentResult` and report host-only progress with `Write-AgentProgress`:
 
@@ -632,9 +633,11 @@ $items = Get-ChildItem -File | Select-Object Name, Length
 Write-AgentResult -InputObject @($items)
 ```
 
-The result is one JSON envelope (`ok`, `status`, `error`, `duration_ms`, `results`, `output`, `errors`, `warnings`, `information`, `truncated`). Pre-execution failures return `ERROR: <CODE>: message`. `-NoShellTool`, `-AllowShell:$false`, `-AllowWrite:$false` and `-NoBuiltinTools` remove the tool; sub-agents never receive it. Details and limitations: [Docs/CodeMode/README.md](CodeMode/README.md#phase-01-02-usage).
+The result is one JSON envelope (`ok`, `status`, `error`, `duration_ms`, `results`, `output`, `errors`, `warnings`, `information`, `truncated`). Pre-execution failures return `ERROR: <CODE>: message`. `-NoShellTool`, `-AllowShell:$false`, `-AllowWrite:$false` and `-NoBuiltinTools` omit CodeMode in `On` and reject `Only`; sub-agents never receive it. Details and limitations: [Docs/CodeMode/README.md](CodeMode/README.md#phase-01-02-usage).
 
-Scripts can call other registered tools (built-in, custom and connected MCP) without another model turn: `$r = Invoke-AgentTool -Name read_file -Arguments @{ path = 'README.md' }` returns `{ok, tool, call_id, data, error, truncated}`. Calls run sequentially on the host thread through the normal dispatcher, keep each tool's own approval prompt, are validated against the tool schema, are limited to 100 attempts per execution, and cannot call `codemode`. The model still receives exactly one `codemode` result. See [Phase 02](CodeMode/README.md#phase-02-calling-tools-from-scripts).
+Scripts can call other registered tools (built-in, custom and connected MCP) without another model turn: `$r = Invoke-AgentTool -Name read_file -Arguments @{ path = 'README.md' }` returns `{ok, tool, call_id, data, error, truncated}`. Calls run sequentially on the host thread through the normal dispatcher, keep each tool's own approval prompt, are validated against the tool schema, share a 100-request budget with discovery per execution, and cannot call `codemode`. The model still receives exactly one `codemode` result. See [Phase 02](CodeMode/README.md#phase-02-calling-tools-from-scripts).
+
+`-CodeMode Only` keeps CodeMode and the available built-in `ask_user`, `show_interactive_menu`, `stop_powershell`, `stop_agent`, and `abort_file_write` tools directly callable. Other authorized tools can be found with `Find-AgentTool` or listed with `Get-AgentTools` inside CodeMode. Use `Get-AgentTool -Name <exact name>` for the full schema and `Invoke-AgentTool` to run it with normal approvals. See [Phase 03](CodeMode/README.md#phase-03-discovery-and-exposure) for paging, configuration, and the mode comparison example.
 
 ### Asking the user questions
 
@@ -1111,6 +1114,7 @@ With `-PassThru`, an object:
 | `Model` | Model id that was used. |
 | `Iterations` | Number of model turns taken. |
 | `PromptTokens` / `CompletionTokens` | Summed token usage, when the provider reports it. |
+| `ToolSchemaTokenEstimate` | Approximate schema tokens for the last turn (`ceil(compact JSON schema characters / 4)`), not provider-reported usage. |
 | `Messages` | The current transcript as an array, suitable for `-History`. After continuation, this includes retained user messages and the preceding final answer, plus the current task's messages and tool interactions. |
 | `RawMessages` | Available transcript before continuation pruning, including earlier assistant/tool messages. Retained in memory; suitable for `-History` when a larger context is wanted. |
 | `ContextPath` | Absolute path of the last successfully saved context in this invocation, or `$null` if none was saved. |

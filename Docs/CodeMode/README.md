@@ -26,7 +26,7 @@ These are implementation specifications, not source patches. The actual private 
 
 ## Phase 01-02 usage
 
-Status: Phases 01 and 02 implemented (see `PROGRESS.md`). Later helpers (discovery, `Invoke-AgentTools`, state, decisions, `Only` mode) are not available yet.
+Status: Phases 01–03 implemented (see `PROGRESS.md`). Batch invocation, state and decision helpers are not available yet.
 
 ```powershell
 Invoke-AgentHarness 'Summarize file sizes here' -CodeMode On
@@ -35,7 +35,7 @@ Invoke-AgentHarness 'Summarize file sizes here' -CodeMode On
 Model-facing tool `codemode`: `code` (string), `description` (string, shown in approval), optional `timeout_seconds` (positive integer, default 60, clamped to 300).
 
 Semantics:
-- Exposed only with `-CodeMode On` and both shell and write permission (`-NoShellTool`, `-AllowShell:$false`, `-AllowWrite:$false`, `-NoBuiltinTools` omit it). The runtime rechecks policy. Sub-agents never receive it.
+- Exposed with `-CodeMode On` or `Only` only when built-ins, shell and writes are allowed. If any is denied, `On` omits CodeMode and `Only` rejects the invocation. The runtime rechecks policy. Sub-agents never receive it.
 - Code is parsed first; syntax errors return `ERROR: INVALID_ARGUMENT` without approval or execution. Then the existing approval prompt shows the description and exact script; `-YOLO` skips it. Denial returns `ERROR: APPROVAL_DENIED`.
 - Each call gets a fresh runspace (`InitialSessionState.CreateDefault2()`, FullLanguage), located at the working directory. No profiles are loaded; modules autoload from `PSModulePath` as usual. The host location and module variables are not changed. The runspace has no host UI, so `Read-Host`, credential prompts and confirmation prompts fail with an error instead of hanging.
 - `Write-AgentResult [-InputObject] <value> [-Depth 1-64]`: an explicit value is stored exactly (a one-element array stays an array; `$null` stays null). Pipeline input becomes one array result. Values serialize immediately to JSON; depth overflow or cycles raise `SERIALIZATION_FAILED`, and more than max(65536, 4 x MaxToolOutputChars) result characters raises `BUDGET_EXCEEDED`. Select plain properties before writing live objects.
@@ -54,8 +54,32 @@ $m = Invoke-AgentTool mcp_fixture_echo @{ text = 'hi' }   # MCP tools use their 
 ```
 
 - `Invoke-AgentTool [-Name] <exact registered name> [[-Arguments] <hashtable>]` returns `{ok, tool, call_id, data, error, truncated}` (plus `media_omitted` when applicable). It never throws for tool failures; `error` is `{code, message, retryable}`.
-- Names resolve case-sensitively through the same per-session tool table the model sees (built-in, custom `-Tools` and connected MCP tools). Arguments are copied as JSON and validated against the tool's JSON schema (required keys, nested types, `additionalProperties`); schemas that cannot be compiled fall back to required/unknown-key checks.
+- Names resolve case-sensitively in the authorized per-session registry (built-ins, custom `-Tools` and connected MCP tools), even when deferred from the model-facing tool list. The bridge checks the live entry and current policy on every call. Arguments are copied as JSON and validated against the tool's JSON schema (required keys, nested types, `additionalProperties`); schemas that cannot be compiled fall back to required/unknown-key checks.
 - Execution is sequential on the host thread through the existing dispatcher `Invoke-AgentHarnessToolCall`, so each tool keeps its own approval prompt, YOLO behavior, MCP redaction and output limit. Approving the outer script does not approve nested gated tools. If the user types guidance at a nested prompt, the remaining nested calls return `APPROVAL_DENIED` and the guidance reaches the agent after the outer result.
 - MCP calls reuse the already open session; nothing reconnects. Text tool output is returned as `data`; output that is a JSON object or array is parsed into structured `data`. Nested images/media are not attached (`media_omitted: true`, placeholder text in `data`).
 - Error codes: `TOOL_NOT_FOUND`, `INVALID_ARGUMENT`, `RECURSION_DENIED` (`codemode` cannot call itself; sub-agents never receive CodeMode), `BUDGET_EXCEEDED` (more than 100 attempts per execution; denied and invalid attempts count), `APPROVAL_DENIED`, `TOOL_FAILED` (tool `ERROR:` result or exception), `TIMEOUT`/`CANCELLED` (deadline or shutdown; queued requests are not dispatched and late responses are discarded), `POLICY_DENIED`.
 - Nested calls are internal: the provider sees one `codemode` tool result; the envelope reports the attempt count as `tool_calls`. Time spent waiting at a nested approval prompt counts against the script deadline.
+
+## Phase 03: discovery and exposure
+
+| Mode | What the model sees |
+|---|---|
+| `Off` (default) | Ordinary tools, unchanged; no built-in CodeMode. |
+| `On` | Ordinary tools plus CodeMode, when permitted. |
+| `Only` | CodeMode plus available built-in `ask_user`, `show_interactive_menu`, `stop_powershell`, `stop_agent` and `abort_file_write`. These exceptions let the model ask or cancel without requesting script approval. |
+
+Choose a mode per invocation. An explicit `-CodeMode` overrides a valid `-CodeModeConfigPath` file containing `{"Mode":"Only"}` (relative to `-WorkingDirectory`); otherwise the file wins over the `Off` default. An invalid supplied file is an error even with a CLI override. Context resume regenerates instructions from the new invocation's mode; it does not restore permissions or change mode mid-session. Historical tool results can still contain metadata that was previously retrieved. `Only` fails when raw execution is not permitted or a custom tool replaces `codemode`; use `Off` or `On` to retain restrictions.
+
+Inside an approved `codemode` script:
+
+```powershell
+$page = Find-AgentTool -Query 'read file' -Limit 5
+Write-AgentResult $page
+$tool = Get-AgentTool -Name 'read_file'  # exact, case-sensitive registered name
+if ($tool) { Write-AgentResult $tool.parameters }
+```
+
+- `Find-AgentTool [-Query <string>] [-Limit <int>] [-Offset <int>]` searches case-insensitively by name, optional `Tags` and description. Results sort by score, then ordinal name. A blank query lists by name; `Get-AgentTools [-Limit <int>] [-Offset <int>]` does the same. Both return `{tools, next_offset, total}`. The page size is 1–50 (default 10) and offset defaults to 0. Each item contains `name`, `summary` (bounded), and `source` (`builtin`, `custom`, or `mcp`). Paging is over the current registry, not a frozen snapshot.
+- `Get-AgentTool -Name <name>` returns one descriptor with full `parameters`, or `$null` if unavailable. `Invoke-AgentTool` uses the exact name and rechecks current policy and availability; discovery does not approve a call. Discovery and invocation share a 100-request budget; `tool_calls` counts invocations only. Large discovery responses fail rather than returning incomplete JSON; use smaller pages for listings.
+- `Only` rejects direct guesses at deferred tools, even though authorized tools remain callable through the bridge. `Sensitive = $true` and `Disabled = $true` are optional custom tool flags that exclude entries from active CodeMode exposure and the bridge; they do not change `Off`. Closed MCP bindings and metadata containing known MCP connection credentials are also excluded. Never embed credentials in tool metadata. Tool descriptions, tags and schemas are data, not instructions or authority.
+- Use `-PassThru` to compare `ToolSchemaTokenEstimate` across the same task with `Off`, `On`, and `Only`. For example, `Invoke-AgentHarness 'Describe this folder' -CodeMode Only -NoCompletionPrompt -PassThru | Select-Object ToolSchemaTokenEstimate, PromptTokens`. The estimate is `ceil(compact schema JSON characters / 4)` for the last request and excludes the system prompt and conversation. `PromptTokens` separately reports summed provider usage when available; it is not a schema-only measure. In a local built-ins-only snapshot, `Off` exposed 27 schemas (~4,946 tokens), `On` exposed 28 (~5,300), and `Only` exposed 6 (~1,615). These are estimates, not provider measurements.

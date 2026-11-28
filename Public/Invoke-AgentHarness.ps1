@@ -201,12 +201,16 @@
     this parameter can further restrict its servers. Unknown names are errors.
 
 .PARAMETER CodeMode
-    Off (default) or On. On exposes the codemode tool, which runs approved raw
-    PowerShell in a fresh dedicated runspace. It is omitted unless both write and
-    shell tools are allowed. Trusted execution with host privileges; NOT sandboxed.
-    Scripts can call registered tools with Invoke-AgentTool; nested calls keep
-    their own approval prompts.
+    Off (default) preserves normal tool exposure. On adds codemode. Only exposes
+    codemode and available built-in interaction/stop/abort tools; use discovery
+    helpers inside scripts for other tools. CodeMode runs approved raw PowerShell
+    with host privileges; NOT sandboxed. If built-ins, shell or writes are denied,
+    On omits codemode and Only fails. Nested calls retain their own approvals.
     See Docs/CodeMode/README.md.
+
+.PARAMETER CodeModeConfigPath
+    Explicit JSON file with one Mode property (Off, On or Only). Relative paths
+    resolve against WorkingDirectory. An explicit -CodeMode overrides a valid file.
 
 .EXAMPLE
     Invoke-AgentHarness 'List the .ps1 files here and say what each one does'
@@ -329,7 +333,7 @@ function Invoke-AgentHarness {
         [switch]$AllowShell = $true,       # compatibility; -AllowShell:$false disables it
         [switch]$NoShellTool,              # disable all shell lifecycle tools (NOT sandboxed)
         [switch]$NoSubAgents,              # disable the sub-agent tools
-        [ValidateSet('Off', 'On')][string]$CodeMode = 'Off', # opt-in raw PowerShell runspace tool (NOT sandboxed)
+        [ValidateSet('Off', 'On', 'Only')][string]$CodeMode = 'Off', # opt-in raw PowerShell runspace tool (NOT sandboxed)
         [ValidateRange(1, 16)][int]$MaxSubAgents = 3,
         [Alias('AutoApprove')][switch]$YOLO, # skip y/N prompts for write/shell
         [string]$WorkingDirectory = (Get-Location).Path,
@@ -340,7 +344,8 @@ function Invoke-AgentHarness {
         # --- output ---------------------------------------------------------
         [switch]$Quiet,                    # turn the verbose trace off
         [switch]$NoPromptSound,            # mute notification sounds before user prompts
-        [switch]$PassThru                  # return an object instead of just the answer
+        [switch]$PassThru,                 # return an object instead of just the answer
+        [ValidateNotNullOrEmpty()][string]$CodeModeConfigPath
     )
 
     # Clipboard and other line-oriented commands can return an array of strings.
@@ -384,10 +389,14 @@ function Invoke-AgentHarness {
         $GlobalSkillPath = if ($NoSkills -or $NoBuiltinTools) { '' } else { Get-AgentHarnessDefaultSkillPath }
     }
 
+    $root = (Resolve-Path -LiteralPath $WorkingDirectory -ErrorAction Stop).ProviderPath
+    $CodeMode = Resolve-AgentHarnessCodeMode -Mode $CodeMode -Explicit:($PSBoundParameters.ContainsKey('CodeMode')) `
+        -ConfigPath $CodeModeConfigPath -Root $root -AllowShell:($AllowShell -and -not $NoShellTool) `
+        -AllowWrite:$AllowWrite -NoBuiltinTools:$NoBuiltinTools
     $personaName = Get-AgentHarnessPersonaName -AgentProfile $AgentProfile -PretendAgent $PretendAgent
     $ctx = @{
         PersonaName     = $personaName
-        Root            = (Resolve-Path -LiteralPath $WorkingDirectory -ErrorAction Stop).ProviderPath
+        Root            = $root
         YOLO            = [bool]$YOLO
         AutoApprove     = [bool]$YOLO # Compatibility for existing custom tools.
         Quiet           = [bool]$Quiet
@@ -470,7 +479,17 @@ function Invoke-AgentHarness {
         $McpServers = Select-AgentHarnessMcpServers -Servers $McpServers -Name $McpServer
     }
 
-    $systemPrompt = Get-AgentHarnessSystemPrompt -WorkingDirectory $ctx.Root `
+    $toolTable = Get-AgentHarnessToolTable -Tools $Tools -NoBuiltinTools:$NoBuiltinTools `
+        -AllowWrite:$AllowWrite -AllowShell:($AllowShell -and -not $NoShellTool) -AllowSubAgents:(-not $NoSubAgents) -AllowSkills:(-not $NoSkills) -DecisionState $ctx.DecisionState `
+        -AllowCodeMode:($CodeMode -ne 'Off')
+    if ($CodeMode -eq 'Only' -and $Tools.Keys -contains 'codemode') {
+        throw 'CodeMode Only requires the built-in codemode tool. Rename the custom codemode tool or use -CodeMode On or Off.'
+    }
+    # The host bridge sees the live registry, not the provider-facing view.
+    if ($CodeMode -ne 'Off') { $ctx.CodeModeToolTable = $toolTable }
+    $exposure = Get-AgentHarnessCodeModeExposure -ToolTable $toolTable -Mode $CodeMode
+    $codeModeInstructions = Get-AgentHarnessCodeModeInstructions -Exposure $exposure -Mode $CodeMode
+    $systemPrompt = Get-AgentHarnessSystemPrompt -WorkingDirectory $ctx.Root -CodeModeInstructions $codeModeInstructions `
         -AdditionalInstructions $Instructions -NoAgentsFile:$NoAgentsFile -SkillState $ctx.SkillState -AgentProfile $AgentProfile -PretendAgent $PretendAgent
     $messages = New-AgentHarnessMessages -SystemPrompt $systemPrompt -Prompt $promptText -History $History `
         -Attachments $Attachments -WorkingDirectory $ctx.Root -PendingInjections $ctx.AutoCompact.PendingInjections
@@ -484,23 +503,16 @@ function Invoke-AgentHarness {
                 -ModelFilter $ModelFilter -ChatUri $ChatUri -Pick:$Pick -All:$All -Log $log))
     $state = @{ Candidates = $candidates; Locked = $false; Attempts = 0; All = [bool]$All }
 
-    $toolTable = Get-AgentHarnessToolTable -Tools $Tools -NoBuiltinTools:$NoBuiltinTools `
-        -AllowWrite:$AllowWrite -AllowShell:($AllowShell -and -not $NoShellTool) -AllowSubAgents:(-not $NoSubAgents) -AllowSkills:(-not $NoSkills) -DecisionState $ctx.DecisionState `
-        -AllowCodeMode:($CodeMode -eq 'On')
-    # The CodeMode bridge resolves nested calls through this same per-session registry (including MCP tools added below).
-    if ($CodeMode -eq 'On') { $ctx.CodeModeToolTable = $toolTable }
-
     $mcpConnections = [Collections.Generic.List[hashtable]]::new()
     try {
         if ($McpServers) {
             Get-AgentHarnessMcpTools -Servers $McpServers -ToolTable $toolTable -Connections $mcpConnections -WorkingDirectory $ctx.Root
         }
-        $toolSpecs = @(ConvertTo-AgentHarnessToolSpec -ToolTable $toolTable)
-        if ($AutoCompact -and $toolSpecs.Count) {
-            $ctx.AutoCompact.ToolSpecCharacters = (ConvertTo-Json -InputObject $toolSpecs -Depth 30 -Compress).Length
-        }
+        $toolSchemaTokenEstimate = 0
+        $exposure = Get-AgentHarnessCodeModeExposure -ToolTable $toolTable -Mode $CodeMode
+        $toolSpecs = @(ConvertTo-AgentHarnessToolSpec -ToolTable $exposure)
         & $log "== $personaName ==" 'Cyan'
-        & $log ("   tools   : " + ($(if ($toolTable.Count) { $toolTable.Keys -join ', ' } else { '(none)' }))) 'DarkGray'
+        & $log ("   tools   : " + ($(if ($exposure.Count) { $exposure.Keys -join ', ' } else { '(none)' }))) 'DarkGray'
         & $log "   workdir : $($ctx.Root)" 'DarkGray'
         & $log "   prompt  : $(Limit-AgentHarnessText $promptText 200)" 'DarkGray'
 
@@ -525,6 +537,15 @@ function Invoke-AgentHarness {
                 Write-Host -Object $Delta -NoNewline -ForegroundColor Gray
             }.GetNewClosure()
             try {
+                if ($CodeMode -ne 'Off' -and $iteration -gt 1) {
+                    $exposure = Get-AgentHarnessCodeModeExposure -ToolTable $toolTable -Mode $CodeMode
+                    $toolSpecs = @(ConvertTo-AgentHarnessToolSpec -ToolTable $exposure)
+                }
+                if ($AutoCompact -or $PassThru) {
+                    $schemaChars = if ($toolSpecs.Count) { (ConvertTo-Json -InputObject $toolSpecs -Depth 30 -Compress).Length } else { 0 }
+                    $ctx.AutoCompact.ToolSpecCharacters = $schemaChars
+                    $toolSchemaTokenEstimate = [long][Math]::Ceiling($schemaChars / 4.0)
+                }
                 $ctx.PayloadTurn = $iteration
                 $ctx.PayloadCallId = $null
                 $turn = Invoke-AgentHarnessTurn -State $state -Messages $messages -ToolSpecs $toolSpecs `
@@ -612,7 +633,7 @@ function Invoke-AgentHarness {
 
                     try {
                         Update-AgentHarnessSkills -State $ctx.SkillState
-                        $systemPrompt = Get-AgentHarnessSystemPrompt -WorkingDirectory $ctx.Root `
+                        $systemPrompt = Get-AgentHarnessSystemPrompt -WorkingDirectory $ctx.Root -CodeModeInstructions $codeModeInstructions `
                             -AdditionalInstructions $Instructions -NoAgentsFile:$NoAgentsFile -SkillState $ctx.SkillState -AgentProfile $AgentProfile -PretendAgent $PretendAgent
                         $nextMessages = New-AgentHarnessMessages -SystemPrompt $systemPrompt -Prompt $nextPrompt `
                             -History $messages.ToArray() -KeepLatestAnswer -WorkingDirectory $ctx.Root `
@@ -654,7 +675,13 @@ function Invoke-AgentHarness {
                     }
                 }
                 else {
-                    $result = Invoke-AgentHarnessToolCall -Call $call -ToolTable $toolTable -Context $ctx `
+                    $name = [string]$call.function.name
+                    if ($CodeMode -ne 'Off' -and $exposure.Contains($name) -and
+                        (-not [object]::ReferenceEquals($exposure[$name], $toolTable[$name]) -or
+                            -not (Test-AgentHarnessCodeModeMetadata -Name $name -Tool $toolTable[$name]))) {
+                        $exposure.Remove($name)
+                    }
+                    $result = Invoke-AgentHarnessToolCall -Call $call -ToolTable $exposure -Context $ctx `
                         -MaxOutputChars $MaxToolOutputChars
                 }
                 $messages.Add($result)
@@ -670,7 +697,7 @@ function Invoke-AgentHarness {
                 }
             }
             if ($ctx.SkillPromptDirty) {
-                $messages[0].content = Get-AgentHarnessSystemPrompt -WorkingDirectory $ctx.Root `
+                $messages[0].content = Get-AgentHarnessSystemPrompt -WorkingDirectory $ctx.Root -CodeModeInstructions $codeModeInstructions `
                     -AdditionalInstructions $Instructions -NoAgentsFile:$NoAgentsFile -SkillState $ctx.SkillState -AgentProfile $AgentProfile -PretendAgent $PretendAgent
                 $ctx.SkillPromptDirty = $false
             }
@@ -713,6 +740,7 @@ function Invoke-AgentHarness {
                 Iterations        = $iteration
                 PromptTokens      = $tokIn
                 CompletionTokens  = $tokOut
+                ToolSchemaTokenEstimate = $toolSchemaTokenEstimate
                 Messages          = $messages.ToArray()
                 RawMessages       = $rawMessages.ToArray()
                 ContextPath       = $ctx.SavedContextPath

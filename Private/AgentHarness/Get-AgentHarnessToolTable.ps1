@@ -13,12 +13,16 @@ function Get-AgentHarnessToolTable {
     $table = [ordered]@{}
     if (-not $NoBuiltinTools) {
         $builtin = Get-AgentHarnessBuiltinTools -AllowWrite:$AllowWrite -AllowShell:$AllowShell -AllowSubAgents:$AllowSubAgents -AllowSkills:$AllowSkills -AllowCodeMode:$AllowCodeMode
-        foreach ($name in $builtin.Keys) { $table[$name] = $builtin[$name] }
+        foreach ($name in $builtin.Keys) {
+            if ($AllowCodeMode) { $builtin[$name].CodeModeSource = 'builtin' }
+            $table[$name] = $builtin[$name]
+        }
     }
     if ($DecisionState -and -not $NoBuiltinTools) {
         $decisionTools = Get-AgentHarnessDecisionTools -State $DecisionState
         foreach ($name in $decisionTools.Keys) {
             if ($table.Contains($name)) { throw 'Decision tool name conflicts with a built-in tool.' }
+            if ($AllowCodeMode) { $decisionTools[$name].CodeModeSource = 'builtin' }
             $table[$name] = $decisionTools[$name]
         }
     }

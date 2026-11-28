@@ -40,6 +40,32 @@ param(
     [Parameter(Mandatory = $true, Position = 0)][string]$Name,
     [Parameter(Position = 1)][AllowNull()][object]$Arguments
 )
+Invoke-AgentCodeModeRequest -Name $Name -Arguments $Arguments
+'@
+        'Find-AgentTool' = @'
+[CmdletBinding()]
+param([Parameter(Position = 0)][ValidateLength(0, 256)][string]$Query = '',
+    [ValidateRange(1, 50)][int]$Limit = 10, [ValidateRange(0, 2147483647)][int]$Offset = 0)
+$r = Invoke-AgentCodeModeRequest -Name 'Find-AgentTool' -Operation discover -Arguments @{ query = $Query; limit = $Limit; offset = $Offset }
+if (-not $r.ok) { throw "$($r.error.code): $($r.error.message)" }
+$r.data
+'@
+        'Get-AgentTools' = @'
+[CmdletBinding()]
+param([ValidateRange(1, 50)][int]$Limit = 10, [ValidateRange(0, 2147483647)][int]$Offset = 0)
+Find-AgentTool -Limit $Limit -Offset $Offset
+'@
+        'Get-AgentTool' = @'
+[CmdletBinding()]
+param([Parameter(Mandatory = $true, Position = 0)][ValidateNotNullOrEmpty()][string]$Name)
+$r = Invoke-AgentCodeModeRequest -Name 'Get-AgentTool' -Operation discover -Arguments @{ name = $Name; limit = 1; offset = 0 }
+if (-not $r.ok) { throw "$($r.error.code): $($r.error.message)" }
+$r.data
+'@
+        # Reuse the repository's plain JSON decoder for discovery: schema strings must not become dates.
+        'ConvertFrom-AgentHarnessContextElement' = ${function:ConvertFrom-AgentHarnessContextElement}.ToString()
+        'Invoke-AgentCodeModeRequest' = @'
+param([string]$Name, [object]$Arguments, [string]$Operation = 'invoke')
 # Queue a plain-data request for the host thread and wait cancellably for its JSON envelope.
 $bridge = $__AgentCodeModeState
 $id = [guid]::NewGuid().ToString('N')
@@ -53,7 +79,7 @@ try { $json = ConvertTo-Json -InputObject $Arguments -Depth 64 -Compress -Warnin
 catch { return & $fail 'INVALID_ARGUMENT' "Arguments could not be converted to JSON: $($_.Exception.Message)" }
 if ($json.Length -gt 1048576) { return & $fail 'INVALID_ARGUMENT' 'Arguments exceed 1,048,576 JSON characters.' }
 $request = [hashtable]::Synchronized(@{
-        Id = $id; Name = $Name; Arguments = $json; Response = $null; Done = $false; Abandoned = $false
+        Id = $id; Name = $Name; Arguments = $json; Operation = $Operation; Response = $null; Done = $false; Abandoned = $false
         Signal = [System.Threading.ManualResetEventSlim]::new($false)
     })
 if ($bridge.Closed) { return & $fail 'CANCELLED' 'The CodeMode execution is shutting down; the tool was not run.' }
@@ -69,7 +95,14 @@ try {
             if ($request.Abandoned) { return & $fail $code 'No host response arrived before the execution ended; the tool may not have run.' }
         }
     }
-    ConvertFrom-Json -InputObject $request.Response -AsHashtable -NoEnumerate -Depth 100
+    if ($Operation -eq 'discover') {
+        $options = [System.Text.Json.JsonDocumentOptions]::new()
+        $options.MaxDepth = 100
+        $document = [System.Text.Json.JsonDocument]::Parse([string]$request.Response, $options)
+        try { ConvertFrom-AgentHarnessContextElement -Element $document.RootElement }
+        finally { $document.Dispose() }
+    }
+    else { ConvertFrom-Json -InputObject $request.Response -AsHashtable -NoEnumerate -Depth 100 }
 }
 finally {
     # Also runs when the pipeline is stopped mid-wait: a late host response is then rejected.

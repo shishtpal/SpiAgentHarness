@@ -46,6 +46,7 @@ function Get-AgentHarnessMcpTools {
                 $ToolTable[$safeName] = @{
                     Description = Protect-AgentHarnessMcpText -Text "[MCP: $serverName] $($tool.description)" -Connection $connection
                     Parameters = $tool.inputSchema
+                    Tags = @($tool.tags | Where-Object { $_ -is [string] -and $_.Length -le 100 } | Select-Object -First 20)
                     RequiresApproval = -not $binding.AutoApprove
                     # Capture the module-bound executor so private commands remain resolvable.
                     Script = { param($a, $ctx) & $invoke -Binding $binding -Arguments $a -Context $ctx }.GetNewClosure()

@@ -9,7 +9,7 @@ function Invoke-AgentHarnessCodeModeTool {
     foreach ($key in $Arguments.Keys) {
         if ($key -cnotin @('code', 'description', 'timeout_seconds')) { return New-AgentHarnessCodeModeError 'INVALID_ARGUMENT' "Unknown codemode argument: $key" }
     }
-    if ($Context.CodeMode -ne 'On') { return New-AgentHarnessCodeModeError 'DISABLED' 'CodeMode is disabled for this invocation.' }
+    if ($Context.CodeMode -notin @('On', 'Only')) { return New-AgentHarnessCodeModeError 'DISABLED' 'CodeMode is disabled for this invocation.' }
     if (-not $Context.AllowShell -or -not $Context.AllowWrite) {
         return New-AgentHarnessCodeModeError 'POLICY_DENIED' 'CodeMode requires both shell and write permission; no code was executed.'
     }

@@ -1,3 +1,3 @@
-Objective: CodeMode Phases 01-02 (runspace `codemode` tool + `Invoke-AgentTool` bridge). Status: Phase 02 complete; all suites pass. Details in Docs/CodeMode/PROGRESS.md.
+Objective: Phase 03 of native PowerShell CodeMode (deferred discovery and Off/On/Only exposure). Production code, docs and tests are in place. Focused CodeMode (273), module integration (21), and decision (552) checks passed on PowerShell 7.6.9. Details: Docs/CodeMode/PROGRESS.md.
 Constraints: one phase at a time; no commits/pushes; do not stage or unstage.
-Next: user review. Phase 03 (discovery, Off/On/Only) not started.
+Phase 03 complete. Full harness regression passed 2,484 checks with a 900-second deadline after an earlier timeout; staged and unstaged diff checks passed. No live provider tests or PowerShell 7.0 runtime verification. Next: user review. Phase 04 not started.

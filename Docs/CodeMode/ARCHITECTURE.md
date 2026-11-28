@@ -24,9 +24,9 @@ The host must drain bridge requests while the runspace is running, not block in 
 | Helper | Input | Result |
 |---|---|---|
 | Invoke-AgentTool | -Name string -Arguments hashtable | normalized envelope |
-| Find-AgentTool | -Query string -Limit int | ranked descriptors |
+| Find-AgentTool | optional `-Query string -Limit int -Offset int` | ranked descriptor page |
 | Get-AgentTool | -Name string | exact authorized schema |
-| Get-AgentTools | optional paging | bounded descriptor list |
+| Get-AgentTools | optional `-Limit int -Offset int` | bounded descriptor page |
 | Invoke-AgentTools | -Calls array -ThrottleLimit int | ordered envelopes |
 | Write-AgentResult | pipeline input or explicit value | adds JSON-safe output |
 | Write-AgentImage | supported image input | existing multimodal output adapter, if available |
@@ -39,7 +39,9 @@ The host must drain bridge requests while the runspace is running, not block in 
 Illustrative nested response: `{ok:true, tool:"name", call_id:"...", data:{...}, error:null}`; failures use `{ok:false,error:{code,message,retryable}}`. Preserve actual structured/multimodal payloads and existing error semantics; normalize only at boundary. Keep incidental PowerShell output separate from explicit results; capture bounded diagnostics, avoid formatting objects prematurely. Serialize with explicit depth and limits; reject cycles/unsupported types without exposing secrets. Output ordering is deterministic for explicit writes; batch results ordered by input index.
 
 ## Configuration (provisional)
-`CodeMode.Mode=Off|On|Only`, `TimeoutSeconds=60`, `MaxTimeoutSeconds=300`, `MaxToolCallsPerExecution=100`, `MaxParallelToolCalls=4`, `MaxOutputChars=16000`, `MaxStateBytes=1048576`, `MaxStateValueBytes=262144`, `EnablePersistentState=true`, `EnableToolDiscovery=true`, `EnableDecisionModels=true`. Use existing config conventions and stricter existing limits. CLI overrides config only when explicitly supplied. Invalid values fail validation. No independent setting may bypass current shell or approval policies. `Only` retains mandatory interactive/control tools if required by current harness; document actual exceptions.
+Phase 03 implements `-CodeMode Off|On|Only` and an explicit `-CodeModeConfigPath` JSON file (`{"Mode":"Only"}`); see the [usage notes](README.md#phase-03-discovery-and-exposure). Remaining settings below are provisional.
+
+`TimeoutSeconds=60`, `MaxTimeoutSeconds=300`, `MaxToolCallsPerExecution=100`, `MaxParallelToolCalls=4`, `MaxOutputChars=16000`, `MaxStateBytes=1048576`, `MaxStateValueBytes=262144`, `EnablePersistentState=true`, `EnableToolDiscovery=true`, `EnableDecisionModels=true`. Use existing config conventions and stricter existing limits. CLI overrides config only when explicitly supplied. Invalid values fail validation. No independent setting may bypass current shell or approval policies. `Only` retains mandatory interactive/control tools if required by current harness; document actual exceptions.
 
 ## Failure model
 Stable errors: DISABLED, POLICY_DENIED, APPROVAL_DENIED, INVALID_ARGUMENT, TOOL_NOT_FOUND, TOOL_FAILED, TIMEOUT, CANCELLED, BUDGET_EXCEEDED, SERIALIZATION_FAILED, UNSUPPORTED, RECURSION_DENIED. Map to existing conventions as appropriate. Completed tool effects are not rolled back. Never retry or replay scripts automatically after partial execution. State staging rolls back on failed invocation, not external effects. Return bounded partial output and status when possible.
