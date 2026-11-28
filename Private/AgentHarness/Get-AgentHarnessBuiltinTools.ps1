@@ -4,7 +4,8 @@ function Get-AgentHarnessBuiltinTools {
         [switch]$AllowWrite = $true,
         [switch]$AllowShell = $true,
         [switch]$AllowSubAgents = $true,
-        [switch]$AllowSkills = $true
+        [switch]$AllowSkills = $true,
+        [switch]$AllowCodeMode # Opt-in; effective only with both write and shell permission.
     )
 
     $tools = [ordered]@{}
@@ -223,6 +224,10 @@ function Get-AgentHarnessBuiltinTools {
         $pythonTools = Get-AgentHarnessPythonTools
         foreach ($name in $pythonTools.Keys) {
             $tools[$name] = $pythonTools[$name]
+        }
+        if ($AllowCodeMode -and $AllowWrite) {
+            $codeModeTools = Get-AgentHarnessCodeModeTools
+            foreach ($name in $codeModeTools.Keys) { $tools[$name] = $codeModeTools[$name] }
         }
     }
 

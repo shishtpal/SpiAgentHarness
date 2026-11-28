@@ -11,6 +11,7 @@ param(
     [switch]$StreamingOnly,
     [switch]$ShellOnly,
     [switch]$PythonOnly,
+    [switch]$CodeModeOnly,
     [switch]$FileWritesOnly
 )
 
@@ -200,7 +201,7 @@ try {
             Invoke-RestMethod -Method Post -Uri $Uri -Headers $Headers -ContentType 'application/json' -Body $Json -TimeoutSec $TimeoutSec
         }
     }
-    if ($StreamingOnly -or -not ($DecisionToolsOnly -or $SearchFilesOnly -or $PromptHistoryOnly -or $ContextOnly -or $ProfilesOnly -or $AutoCompactOnly -or $ShellOnly -or $PythonOnly -or $FileWritesOnly)) {
+    if ($StreamingOnly -or -not ($DecisionToolsOnly -or $SearchFilesOnly -or $PromptHistoryOnly -or $ContextOnly -or $ProfilesOnly -or $AutoCompactOnly -or $ShellOnly -or $PythonOnly -or $CodeModeOnly -or $FileWritesOnly)) {
         . (Join-Path $PSScriptRoot 'AgentHarness.Streaming.Tests.ps1')
         if ($StreamingOnly) {
             Write-Host "Passed $checks streaming checks. Isolated fixture and synthetic HTTP handler; no live requests."
@@ -220,6 +221,11 @@ try {
     if ($PythonOnly) {
         . (Join-Path $PSScriptRoot 'AgentHarness.Python.Tests.ps1')
         Write-Host "Passed $checks Python checks. Isolated fixture and synthetic runtimes; no live downloads."
+        return
+    }
+    if ($CodeModeOnly) {
+        . (Join-Path $PSScriptRoot 'AgentHarness.CodeMode.Tests.ps1')
+        Write-Host "Passed $checks CodeMode checks. Isolated fixture, fresh runspaces and mocked providers."
         return
     }
     if ($DecisionToolsOnly) {
@@ -1698,6 +1704,7 @@ exit 7
     . (Join-Path $PSScriptRoot 'AgentHarness.FileWrites.Tests.ps1')
     . (Join-Path $PSScriptRoot 'AgentHarness.Shell.Tests.ps1')
     . (Join-Path $PSScriptRoot 'AgentHarness.Python.Tests.ps1')
+    . (Join-Path $PSScriptRoot 'AgentHarness.CodeMode.Tests.ps1')
     . (Join-Path $PSScriptRoot 'AgentHarness.Mcp.Tests.ps1')
     . (Join-Path $PSScriptRoot 'AgentHarness.Decisions.Tests.ps1')
     . (Join-Path $PSScriptRoot 'AgentHarness.PromptHistory.Tests.ps1')

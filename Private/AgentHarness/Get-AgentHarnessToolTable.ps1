@@ -6,12 +6,13 @@ function Get-AgentHarnessToolTable {
         [switch]$AllowShell = $true,
         [switch]$AllowSubAgents = $true,
         [switch]$AllowSkills = $true,
+        [switch]$AllowCodeMode,
         [hashtable]$DecisionState
     )
 
     $table = [ordered]@{}
     if (-not $NoBuiltinTools) {
-        $builtin = Get-AgentHarnessBuiltinTools -AllowWrite:$AllowWrite -AllowShell:$AllowShell -AllowSubAgents:$AllowSubAgents -AllowSkills:$AllowSkills
+        $builtin = Get-AgentHarnessBuiltinTools -AllowWrite:$AllowWrite -AllowShell:$AllowShell -AllowSubAgents:$AllowSubAgents -AllowSkills:$AllowSkills -AllowCodeMode:$AllowCodeMode
         foreach ($name in $builtin.Keys) { $table[$name] = $builtin[$name] }
     }
     if ($DecisionState -and -not $NoBuiltinTools) {

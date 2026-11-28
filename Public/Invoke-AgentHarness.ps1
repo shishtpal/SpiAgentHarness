@@ -200,6 +200,12 @@
     servers are inactive. An explicit -McpServers hashtable is already an opt-in;
     this parameter can further restrict its servers. Unknown names are errors.
 
+.PARAMETER CodeMode
+    Off (default) or On. On exposes the codemode tool, which runs approved raw
+    PowerShell in a fresh dedicated runspace. It is omitted unless both write and
+    shell tools are allowed. Trusted execution with host privileges; NOT sandboxed.
+    See Docs/CodeMode/README.md.
+
 .EXAMPLE
     Invoke-AgentHarness 'List the .ps1 files here and say what each one does'
 
@@ -321,6 +327,7 @@ function Invoke-AgentHarness {
         [switch]$AllowShell = $true,       # compatibility; -AllowShell:$false disables it
         [switch]$NoShellTool,              # disable all shell lifecycle tools (NOT sandboxed)
         [switch]$NoSubAgents,              # disable the sub-agent tools
+        [ValidateSet('Off', 'On')][string]$CodeMode = 'Off', # opt-in raw PowerShell runspace tool (NOT sandboxed)
         [ValidateRange(1, 16)][int]$MaxSubAgents = 3,
         [Alias('AutoApprove')][switch]$YOLO, # skip y/N prompts for write/shell
         [string]$WorkingDirectory = (Get-Location).Path,
@@ -386,6 +393,7 @@ function Invoke-AgentHarness {
         AllowWrite      = [bool]$AllowWrite
         AllowShell      = [bool]($AllowShell -and -not $NoShellTool)
         MaxToolOutputChars = $MaxToolOutputChars
+        CodeMode        = $CodeMode
         FileWriteState  = New-AgentHarnessFileWriteState -Options $FileWriteOptions
         ToolPayloadDiagnostics = [bool]$ToolPayloadDiagnostics
         ShellProcesses  = [ordered]@{}
@@ -475,7 +483,8 @@ function Invoke-AgentHarness {
     $state = @{ Candidates = $candidates; Locked = $false; Attempts = 0; All = [bool]$All }
 
     $toolTable = Get-AgentHarnessToolTable -Tools $Tools -NoBuiltinTools:$NoBuiltinTools `
-        -AllowWrite:$AllowWrite -AllowShell:($AllowShell -and -not $NoShellTool) -AllowSubAgents:(-not $NoSubAgents) -AllowSkills:(-not $NoSkills) -DecisionState $ctx.DecisionState
+        -AllowWrite:$AllowWrite -AllowShell:($AllowShell -and -not $NoShellTool) -AllowSubAgents:(-not $NoSubAgents) -AllowSkills:(-not $NoSkills) -DecisionState $ctx.DecisionState `
+        -AllowCodeMode:($CodeMode -eq 'On')
 
     $mcpConnections = [Collections.Generic.List[hashtable]]::new()
     try {

@@ -185,6 +185,7 @@ The Kilo and Cline referers and titles match their [Kilo provider source](https:
 | `-McpConfigPath` | module's `mcp.json` | JSON configuration file. Aliases: `-McpConfigFile`, `-McpConfig`. Cannot be combined with `-McpServers`. An explicit server map overrides the shared default. |
 | `-NoBuiltinTools` | off | Do not register the built-in tools. |
 | `-AllowWrite` | on | Enables `write_file`, `edit_file` and the staged file-write workflow. Destination changes require confirmation unless `-YOLO` is active. `-AllowWrite:$false` disables all these tools. |
+| `-CodeMode` | `Off` | `On` exposes the opt-in `codemode` tool (raw PowerShell in a fresh runspace). Omitted unless both write and shell tools are allowed. **Not sandboxed.** See [CodeMode](#codemode-phase-01). |
 | `-NoShellTool` | off | Disable `run_powershell`, `start_powershell`, `poll_powershell`, `stop_powershell` and `run_python`. `-AllowShell` remains supported; `-AllowShell:$false` also disables them. **Commands are not sandboxed.** |
 | `-NoSubAgents` | off | Disable `spawn_agent`, `agent_status`, `wait_agent` and `stop_agent`. Children always use this flag to prevent recursive delegation. Disabling shell execution also removes `spawn_agent`. |
 | `-MaxSubAgents` | `3` | Maximum active children launched by this invocation, from 1 to 16. Completed, failed, stopped or interrupted children release their slot. |
@@ -621,6 +622,17 @@ Each call starts a separate process in `WorkingDirectory`. Code is passed as UTF
 The deadline includes discovery, downloads, dependency setup and execution. Native process deadlines use whole seconds, rounded up for the remaining phase; process termination and pipe-drain cleanup may add a short grace period. Both output pipes are drained concurrently with bounded tails and explicit truncation notices. Results include the selected runtime source, terminal state and available exit code, even for failures. Timeout or interruption that unwinds the call's `finally` block stops the owned process tree; abruptly terminating the host or deliberately detaching descendants has the same limitations as PowerShell execution.
 
 Approval displays the code, requested packages, deadline and permission for uv downloads, including in `-Quiet`; `-YOLO` skips the prompt. `-NoShellTool`, `-AllowShell:$false`, and `-NoBuiltinTools` also remove `run_python`. Read-only child agents cannot use this built-in. Python executes as the current user and has the same filesystem and network access as a normal local process.
+
+### CodeMode (Phase 01)
+
+`-CodeMode On` adds `codemode` with required `code` and `description` and optional `timeout_seconds` (default 60, clamped to 300). Each call is parsed first (syntax errors never run), approved like shell commands unless `-YOLO`, then executed in a fresh PowerShell 7 runspace in the working directory without profiles. Scripts return data with `Write-AgentResult` and report host-only progress with `Write-AgentProgress`:
+
+```powershell
+$items = Get-ChildItem -File | Select-Object Name, Length
+Write-AgentResult -InputObject @($items)
+```
+
+The result is one JSON envelope (`ok`, `status`, `error`, `duration_ms`, `results`, `output`, `errors`, `warnings`, `information`, `truncated`). Pre-execution failures return `ERROR: <CODE>: message`. `-NoShellTool`, `-AllowShell:$false`, `-AllowWrite:$false` and `-NoBuiltinTools` remove the tool; sub-agents never receive it. Details and limitations: [Docs/CodeMode/README.md](CodeMode/README.md#phase-01-usage).
 
 ### Asking the user questions
 
