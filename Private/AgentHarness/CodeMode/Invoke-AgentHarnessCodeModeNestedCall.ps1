@@ -2,7 +2,7 @@ function Invoke-AgentHarnessCodeModeNestedCall {
     # Host-thread side of Invoke-AgentTool: policy, budget, schema validation, then the existing dispatcher.
     # Returns a normalized envelope as an ordered dictionary.
     param([string]$Id, [string]$Name, [string]$ArgumentsJson, [hashtable]$State, [hashtable]$Context,
-        [string]$Operation = 'invoke', [hashtable]$Transaction)
+        [string]$Operation = 'invoke', [hashtable]$Transaction, [switch]$Reserved, [switch]$Prepare)
 
     $envelope = [ordered]@{ ok = $false; tool = $Name; call_id = $Id; data = $null; error = $null; truncated = $false }
     $fail = {
@@ -11,16 +11,19 @@ function Invoke-AgentHarnessCodeModeNestedCall {
         $envelope
     }
 
-    # Every attempt counts, including denied and invalid ones.
-    switch ($Operation) {
-        'discover' { $State.DiscoveryCalls = 1 + [int]$State.DiscoveryCalls }
-        'state' { $State.StateCalls = 1 + [int]$State.StateCalls }
-        default { $State.ToolCalls++ }
+    # Batches reserve all slots up front. Single attempts are still counted even if denied or invalid.
+    if (-not $Reserved) {
+        switch ($Operation) {
+            'discover' { $State.DiscoveryCalls = 1 + [int]$State.DiscoveryCalls }
+            'state' { $State.StateCalls = 1 + [int]$State.StateCalls }
+            default { $State.ToolCalls++ }
+        }
+        if (($State.ToolCalls + [int]$State.DiscoveryCalls + [int]$State.StateCalls) -gt $State.MaxToolCalls) {
+            return & $fail 'BUDGET_EXCEEDED' "This execution exceeded $($State.MaxToolCalls) bridge requests."
+        }
     }
-    if (($State.ToolCalls + [int]$State.DiscoveryCalls + [int]$State.StateCalls) -gt $State.MaxToolCalls) {
-        return & $fail 'BUDGET_EXCEEDED' "This execution exceeded $($State.MaxToolCalls) bridge requests."
-    }
-    if ([datetime]::UtcNow -ge $State.DeadlineUtc) { return & $fail 'TIMEOUT' 'The CodeMode deadline passed before dispatch; the tool was not run.' }
+    $stopCode = Get-AgentHarnessCodeModeStopCode -State $State
+    if ($stopCode) { return & $fail $stopCode 'The CodeMode execution stopped before dispatch; the tool was not run.' }
     if ($Context.CodeMode -notin @('On', 'Only') -or -not $Context.AllowShell -or -not $Context.AllowWrite) { return & $fail 'POLICY_DENIED' 'CodeMode is no longer permitted; the tool was not run.' }
     if ($State.Redirected) { return & $fail 'APPROVAL_DENIED' 'The user supplied guidance at an earlier approval prompt; remaining nested calls are skipped.' }
     if ($Operation -eq 'state') {
@@ -57,28 +60,39 @@ function Invoke-AgentHarnessCodeModeNestedCall {
 
     # Reuse the existing dispatcher: tool scripts keep their own approval prompts and output conventions.
     $call = @{ id = "codemode_$Id"; type = 'function'; function = @{ name = $Name; arguments = $ArgumentsJson } }
+    if ($Prepare) { return @{ Call = $call; Envelope = $envelope; ScriptText = $tool.Script.ToString() } }
+    $stopCode = Get-AgentHarnessCodeModeStopCode -State $State
+    if ($stopCode) { return & $fail $stopCode 'The CodeMode execution stopped before dispatch; the tool was not run.' }
     $priorMedia = $Context._PendingToolMedia
+    $mediaOmitted = $false
     try {
         $message = Invoke-AgentHarnessToolCall -Call $call -ToolTable $toolTable -Context $Context -MaxOutputChars $State.MaxNestedResultChars
     }
+    catch [Management.Automation.PipelineStoppedException] { throw }
     catch { return & $fail 'TOOL_FAILED' "Dispatcher failed: $($_.Exception.Message)" }
     finally {
         if ($Context.ApprovalFeedback) { $State.Redirected = $true }
+        if (-not [object]::ReferenceEquals($Context._PendingToolMedia, $priorMedia)) {
+            # Nested media cannot be attached to the single outer result; keep only the placeholder text.
+            $Context._PendingToolMedia = $priorMedia
+            $mediaOmitted = $true
+        }
     }
-    $mediaOmitted = $false
-    if (-not [object]::ReferenceEquals($Context._PendingToolMedia, $priorMedia)) {
-        # Nested media cannot be attached to the single outer result; keep only the placeholder text.
-        $Context._PendingToolMedia = $priorMedia
-        $mediaOmitted = $true
-    }
+    $stopCode = Get-AgentHarnessCodeModeStopCode -State $State
+    if ($stopCode) { return & $fail $stopCode 'The tool did not return before CodeMode stopped. Its effects may already have occurred; it was not replayed.' }
+    ConvertTo-AgentHarnessCodeModeNestedResult -Envelope $envelope -Content ([string]$message.content) -Redirected:$State.Redirected -MediaOmitted:$mediaOmitted
+}
 
-    $content = [string]$message.content
+function ConvertTo-AgentHarnessCodeModeNestedResult {
+    param([Collections.IDictionary]$Envelope, [string]$Content, [switch]$Redirected, [switch]$MediaOmitted)
+
     $envelope.truncated = $content -match '\n\.\.\.\[truncated \d+ chars\]$'
     if ($content -like 'ERROR:*' -or $content -like 'Denied:*') {
         $text = ($content -replace '^(ERROR|Denied):\s*', '').Trim()
         $code = if ($content -like 'Denied:*' -or $text -match '^the user denied\b') { 'APPROVAL_DENIED' } else { 'TOOL_FAILED' }
-        if ($State.Redirected) { $code = 'APPROVAL_DENIED' }
-        return & $fail $code (Limit-AgentHarnessText -Text $text -Max 2000)
+        if ($Redirected) { $code = 'APPROVAL_DENIED' }
+        $envelope.error = [ordered]@{ code = $code; message = Limit-AgentHarnessText -Text $text -Max 2000; retryable = $false }
+        return $envelope
     }
     $envelope.ok = $true
     $data = $content

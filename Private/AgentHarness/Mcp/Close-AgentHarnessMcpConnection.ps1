@@ -1,18 +1,29 @@
 function Close-AgentHarnessMcpConnection {
-    param([hashtable]$Connection)
+    param([hashtable]$Connection, [switch]$AbortStdio)
 
     if (-not $Connection -or $Connection.Closed) { return }
     $Connection.Closed = $true
     if ($Connection.Process) {
-        try { $Connection.Process.StandardInput.Close() } catch { }
+        # On abort a pending pipe write can make closing/flushing stdin block.
+        if (-not $AbortStdio) { try { $Connection.Process.StandardInput.Close() } catch { } }
         try {
-            if (-not $Connection.Process.WaitForExit(500)) {
+            if ($AbortStdio -or -not $Connection.Process.WaitForExit(500)) {
                 $Connection.Process.Kill($true)
                 $null = $Connection.Process.WaitForExit(1000)
             }
         }
         catch { } # Cleanup must not replace the original failure or user interruption.
-        finally { $Connection.Process.Dispose() }
+        finally {
+            if ($AbortStdio) { try { $Connection.Process.StandardInput.BaseStream.Dispose() } catch { } }
+            if ($Connection.Reader) { try { $Connection.Reader.Dispose() } catch { } }
+            if ($Connection.StderrDrain) {
+                try { $Connection.Process.StandardError.Dispose() } catch { }
+                if ('SpiAgentHarness.AgentHarnessTaskCleanup' -as [type]) {
+                    [SpiAgentHarness.AgentHarnessTaskCleanup]::ReleaseLater($Connection.StderrDrain)
+                }
+            }
+            $Connection.Process.Dispose()
+        }
     }
     if ($Connection.HttpClient) {
         # Release legacy HTTP sessions, without allowing teardown to hold up exit.

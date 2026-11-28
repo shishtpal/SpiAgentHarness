@@ -6,6 +6,7 @@ function Invoke-AgentHarnessShellTool {
     )
 
     $ErrorActionPreference = 'Stop'
+    $execution = $Context.CodeModeExecution
     $launch = $Operation -in 'run', 'start'
     $allowed = if ($launch) { @('command', 'timeout_sec') } elseif ($Operation -eq 'poll') { @('process_id', 'wait_ms') } else { @('process_id') }
     foreach ($key in $Arguments.Keys) {
@@ -32,8 +33,11 @@ function Invoke-AgentHarnessShellTool {
             if (@($Context.ShellProcesses.Values | Where-Object { -not $_.Completed }).Count -ge 8) { throw 'At most eight shell processes may run in one invocation.' }
         }
         if (-not (Confirm-AgentHarnessAction $Context "run PowerShell (deadline ${timeout}s): $($Arguments.command)")) { return 'ERROR: the user denied this command.' }
+        if ($execution) { $execution.CancellationToken.ThrowIfCancellationRequested() }
         if ($Operation -eq 'run') {
-            return Invoke-AgentHarnessShell -Command $Arguments.command -WorkingDirectory $Context.Root -TimeoutSec $timeout -MaxOutputChars $limit
+            $options = @{}
+            if ($execution) { $options.CancellationToken = $execution.CancellationToken }
+            return Invoke-AgentHarnessShell -Command $Arguments.command -WorkingDirectory $Context.Root -TimeoutSec $timeout -MaxOutputChars $limit @options
         }
         if ($null -eq $Context.ShellProcesses) { $Context.ShellProcesses = [ordered]@{} }
         if ($Context.ShellProcesses.Count -ge 32) {
@@ -43,13 +47,21 @@ function Invoke-AgentHarnessShellTool {
         }
         $process = New-AgentHarnessShellProcess -Command $Arguments.command -WorkingDirectory $Context.Root -TimeoutSec $timeout
         $Context.ShellProcesses[$process.Id] = $process
+        if ($execution) { $execution.ShellProcessIds.Add($process.Id) }
     }
     else {
         if ($Arguments.process_id -isnot [string] -or $Arguments.process_id -cnotmatch '^[a-f0-9]{32}$') { throw 'process_id must be an ID returned by start_powershell.' }
         if (-not $Context.ShellProcesses -or -not $Context.ShellProcesses.Contains($Arguments.process_id)) { throw 'Unknown shell process ID for this invocation.' }
         $process = $Context.ShellProcesses[$Arguments.process_id]
         if ($Operation -eq 'stop') { $process.Stop(); $wait = 1000 }
-        if ($wait) { $null = $process.Wait($wait) }
+        if ($wait -and $execution) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while ($timer.ElapsedMilliseconds -lt $wait) {
+                $execution.CancellationToken.ThrowIfCancellationRequested()
+                if ($process.Wait([int][Math]::Clamp($wait - $timer.ElapsedMilliseconds, 1, 100))) { break }
+            }
+        }
+        elseif ($wait) { $null = $process.Wait($wait) }
     }
     Format-AgentHarnessShellResult -Process $process -MaxOutputChars $limit -IncludeId
 }

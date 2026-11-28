@@ -210,6 +210,9 @@
     Context saves export state; resuming forks it. Where a configured question
     decision tool is available, Invoke-AgentDecision uses its active profile and
     a separate approval. PassThru reports CodeModeDecisionUsage separately.
+    Invoke-AgentTools batches independent calls with ordered results and a
+    bounded throttle (only audited read-only tools run in parallel). Deadline
+    or cancellation stops further dispatch; completed effects are not undone.
     See Docs/CodeMode/README.md.
 
 .PARAMETER CodeModeConfigPath
@@ -487,9 +490,10 @@ function Invoke-AgentHarness {
         $McpServers = Select-AgentHarnessMcpServers -Servers $McpServers -Name $McpServer
     }
 
+    if ($CodeMode -ne 'Off') { $ctx.CodeModeParallelHandlers = @{} }
     $toolTable = Get-AgentHarnessToolTable -Tools $Tools -NoBuiltinTools:$NoBuiltinTools `
         -AllowWrite:$AllowWrite -AllowShell:($AllowShell -and -not $NoShellTool) -AllowSubAgents:(-not $NoSubAgents) -AllowSkills:(-not $NoSkills) -DecisionState $ctx.DecisionState `
-        -AllowCodeMode:($CodeMode -ne 'Off')
+        -AllowCodeMode:($CodeMode -ne 'Off') -CodeModeParallelHandlers $ctx.CodeModeParallelHandlers
     if ($CodeMode -eq 'Only' -and $Tools.Keys -contains 'codemode') {
         throw 'CodeMode Only requires the built-in codemode tool. Rename the custom codemode tool or use -CodeMode On or Off.'
     }

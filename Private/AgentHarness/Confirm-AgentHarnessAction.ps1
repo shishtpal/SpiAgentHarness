@@ -1,6 +1,8 @@
 function Confirm-AgentHarnessAction {
     param($Ctx, [string]$Description)
     $Ctx.ApprovalFeedback = $null
+    $execution = $Ctx.CodeModeExecution
+    if ($execution -and (Get-AgentHarnessCodeModeStopCode -State $execution)) { return $false }
     if ($Ctx.YOLO) { return $true }
 
     Write-AgentHarnessBlock -Title 'Approval required' -Text $Description -Color Yellow
@@ -9,7 +11,16 @@ function Confirm-AgentHarnessAction {
         catch { } # Audio must not prevent the user from approving or denying an action.
     }
 
-    $reply = Read-Host 'Allow? [y/N, or type guidance to skip and redirect the agent]'
+    $prompt = 'Allow? [y/N, or type guidance to skip and redirect the agent]'
+    $reply = if ($execution -and $Host.Name -eq 'ConsoleHost' -and (Test-InteractiveConsole)) {
+        Read-InteractiveText -Title $prompt -Description 'The CodeMode deadline includes this prompt.' -AllowEmpty `
+            -KeyReader { Read-AgentHarnessCodeModeConsoleKey -Execution $execution }
+    }
+    else {
+        if ($execution -and (Get-AgentHarnessCodeModeStopCode -State $execution)) { return $false }
+        Read-Host $prompt
+    }
+    if ($execution -and (Get-AgentHarnessCodeModeStopCode -State $execution)) { return $false }
     $choice = ([string]$reply).Trim()
     Write-AgentHarnessPromptHistory -Context $Ctx -Type 'approval_reply' -Text ([string]$reply)
 

@@ -31,6 +31,7 @@ function Invoke-AgentHarnessCodeModeDecision {
         $Envelope.error = [ordered]@{ code = $code; message = $message; retryable = $retryable }
         $Envelope
     }
+    if ($code = Get-AgentHarnessCodeModeStopCode -State $State) { return & $fail $code 'CodeMode stopped before the decision request was sent.' }
     $definition = Get-AgentHarnessCodeModeDecisionDefinition -Name $Envelope.tool -Tool $Tool -Context $Context
     if (-not $definition -or -not (Test-AgentHarnessCodeModeDecisionCredential -Definition $definition)) {
         return & $fail 'DECISION_UNAVAILABLE' 'No authorized, credentialed question decision tool with that exact name is available. Check the decision configuration.'
@@ -56,10 +57,11 @@ function Invoke-AgentHarnessCodeModeDecision {
     # The payload is already built, so files cannot change between approval and transmission.
     $attachments = if ($options.Attachment.Count) { $options.Attachment -join "`n" } else { '(none)' }
     $approval = "send this decision request to [$($options.Provider)] $($options.Model) ($($options.DecisionUri)). The attached image contents, if any, will also be sent.`nArguments (state, questions, optional attachments):`n$ArgumentsJson`nImage paths:`n$attachments"
-    if (-not (Confirm-AgentHarnessAction $Context $approval)) {
-        if ($Context.ApprovalFeedback) { $State.Redirected = $true }
-        return & $fail 'APPROVAL_DENIED' 'The user did not approve this decision request; nothing was sent.'
-    }
+    if ($code = Get-AgentHarnessCodeModeStopCode -State $State) { return & $fail $code 'CodeMode stopped before the decision request was sent.' }
+    $approved = Confirm-AgentHarnessAction $Context $approval
+    if (-not $approved -and $Context.ApprovalFeedback) { $State.Redirected = $true }
+    if ($code = Get-AgentHarnessCodeModeStopCode -State $State) { return & $fail $code 'CodeMode stopped during decision approval; nothing was sent.' }
+    if (-not $approved) { return & $fail 'APPROVAL_DENIED' 'The user did not approve this decision request; nothing was sent.' }
     if (($State.DeadlineUtc - [datetime]::UtcNow).TotalSeconds -lt 1) {
         return & $fail 'TIMEOUT' 'Not enough CodeMode time remained after approval; nothing was sent.'
     }
@@ -70,11 +72,12 @@ function Invoke-AgentHarnessCodeModeDecision {
     try {
         $result = Invoke-DecisionModelPreparedRequest -Request $request -Connection $connection -Provider $options.Provider `
             -Model $options.Model -Protocol $options.Protocol -TimeoutSec $options.TimeoutSec -MaxRetries $options.MaxRetries `
-            -Log {} -DeadlineUtc $State.DeadlineUtc
+            -Log {} -DeadlineUtc $State.DeadlineUtc -CancellationToken $State.CancellationToken
     }
     catch {
         if ($_.Exception -is [Management.Automation.PipelineStoppedException]) { throw }
-        if ($_.Exception -is [TimeoutException] -or [datetime]::UtcNow -ge $State.DeadlineUtc) {
+        if ($code = Get-AgentHarnessCodeModeStopCode -State $State) { return & $fail $code 'CodeMode stopped before the decision completed; the provider may have processed it.' }
+        if ($_.Exception -is [TimeoutException]) {
             return & $fail 'TIMEOUT' 'The decision request did not complete within its deadline; the provider may have processed it.'
         }
         $status = $_.Exception.Data['Status']
@@ -82,13 +85,13 @@ function Invoke-AgentHarnessCodeModeDecision {
         $retryable = $status -eq 429 -or ($status -ge 500 -and $status -lt 600)
         return & $fail 'DECISION_FAILED' 'The decision provider failed or returned an invalid result. Check the configured model, credentials and provider status.' $retryable
     }
-    # Record once even if the script later fails or the reply is too late or too large for the bridge.
+    if ($code = Get-AgentHarnessCodeModeStopCode -State $State) { return & $fail $code 'CodeMode stopped before the decision completed; the provider may have processed it.' }
+    # Record once even if the script later fails or the reply is too large for the bridge.
     if ($null -eq $Context.CodeModeDecisionUsage) { $Context.CodeModeDecisionUsage = [Collections.Generic.List[object]]::new() }
     $Context.CodeModeDecisionUsage.Add(@{
             Tool = $Envelope.tool; CallId = $Envelope.call_id; Provider = $result.Provider
             RequestedModel = $result.RequestedModel; Model = $result.Model; Usage = $result.Usage
         })
-    if ([datetime]::UtcNow -ge $State.DeadlineUtc) { return & $fail 'TIMEOUT' 'The provider responded after the CodeMode deadline.' }
     $Envelope.ok = $true
     $Envelope.data = $result | Select-Object Answers, Summary, RequestedModel, Model, Provider, ServedBy, Id, Usage, ElapsedMilliseconds
     $Envelope

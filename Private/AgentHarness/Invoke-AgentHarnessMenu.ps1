@@ -27,15 +27,20 @@ function Invoke-AgentHarnessMenu {
         Assert-AgentHarnessMenuQuestion -Question $question
     }
 
+    $consoleOptions = @{}
+    $execution = $Context.CodeModeExecution
+    if ($execution) { $consoleOptions.KeyReader = { Read-AgentHarnessCodeModeConsoleKey -Execution $execution } }
     $answers = [Collections.Generic.List[object]]::new()
     $cancelled = $false
     foreach ($question in $questions) {
+        if ($execution -and (Get-AgentHarnessCodeModeStopCode -State $execution)) { break }
         if (-not $Context.NoPromptSound) {
             try { Invoke-Sound }
             catch { } # Audio must not prevent the user from choosing.
         }
         $selection = @(Show-InteractiveMenu -Options $question.options -Title $question.title `
-                -MultiSelect:($question.multi_select -eq $true) -Filter -ErrorAction Stop 2>&1)
+                -MultiSelect:($question.multi_select -eq $true) -Filter @consoleOptions -ErrorAction Stop 2>&1)
+        if ($execution -and (Get-AgentHarnessCodeModeStopCode -State $execution)) { break }
 
         # An external menu can explicitly write a nonterminating error. Stop the batch too.
         $menuError = $selection | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | Select-Object -First 1

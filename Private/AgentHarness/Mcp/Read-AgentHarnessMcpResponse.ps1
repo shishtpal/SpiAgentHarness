@@ -1,13 +1,15 @@
 function Read-AgentHarnessMcpResponse {
     param(
         $Reader, [hashtable]$Connection, [object]$Id,
-        [Diagnostics.Stopwatch]$Timer, [switch]$Sse
+        [Diagnostics.Stopwatch]$Timer, [switch]$Sse, [hashtable]$Execution, [hashtable]$Dispatch,
+        [Threading.CancellationToken]$ReadToken = [Threading.CancellationToken]::None
     )
 
     $size = 0
     $eventData = [Collections.Generic.List[string]]::new()
     while ($true) {
-        $line = Wait-AgentHarnessMcpTask -Task ($Reader.ReadLineAsync()) -Timer $Timer -TimeoutSec $Connection.TimeoutSec
+        Assert-AgentHarnessMcpExecution $Execution
+        $line = Wait-AgentHarnessMcpTask -Task ($Reader.ReadLineAsync($ReadToken)) -Timer $Timer -TimeoutSec $Connection.TimeoutSec -Execution $Execution
         if ($null -eq $line) { throw 'MCP connection ended before a matching response arrived.' }
         $size += $line.Length
         if ($size -gt $Connection.MaxResponseChars) { throw 'MCP response exceeded MaxResponseChars.' }
@@ -29,11 +31,10 @@ function Read-AgentHarnessMcpResponse {
                 # No sampling, roots, or elicitation capability is advertised. Reject unsolicited requests.
                 $reply = @{ jsonrpc = '2.0'; id = $message.id; error = @{ code = -32601; message = 'Client method not supported.' } }
                 if ($Connection.Transport -eq 'stdio') {
-                    Wait-AgentHarnessMcpTask -Task ($Connection.Process.StandardInput.WriteLineAsync(($reply | ConvertTo-Json -Depth 20 -Compress))) -Timer $Timer -TimeoutSec $Connection.TimeoutSec | Out-Null
-                    Wait-AgentHarnessMcpTask -Task ($Connection.Process.StandardInput.FlushAsync()) -Timer $Timer -TimeoutSec $Connection.TimeoutSec | Out-Null
+                    Write-AgentHarnessMcpLine -Connection $Connection -Json ($reply | ConvertTo-Json -Depth 20 -Compress) -Timer $Timer -Execution $Execution -Dispatch $Dispatch
                 }
                 else {
-                    Invoke-AgentHarnessMcpHttp -Connection $Connection -Message $reply -Timer $Timer -Notification | Out-Null
+                    Invoke-AgentHarnessMcpHttp -Connection $Connection -Message $reply -Timer $Timer -Notification -Execution $Execution -Dispatch $Dispatch | Out-Null
                 }
             }
             continue

@@ -7,7 +7,8 @@ function Get-AgentHarnessToolTable {
         [switch]$AllowSubAgents = $true,
         [switch]$AllowSkills = $true,
         [switch]$AllowCodeMode,
-        [hashtable]$DecisionState
+        [hashtable]$DecisionState,
+        [hashtable]$CodeModeParallelHandlers
     )
 
     $table = [ordered]@{}
@@ -16,6 +17,10 @@ function Get-AgentHarnessToolTable {
         foreach ($name in $builtin.Keys) {
             if ($AllowCodeMode) { $builtin[$name].CodeModeSource = 'builtin' }
             $table[$name] = $builtin[$name]
+        }
+        if ($AllowCodeMode -and $null -ne $CodeModeParallelHandlers) {
+            # These handlers use only their arguments and an absolute working root, with text output and no host UI.
+            foreach ($name in 'get_datetime', 'list_directory', 'read_file') { $CodeModeParallelHandlers[$name] = $builtin[$name].Script }
         }
     }
     if ($DecisionState -and -not $NoBuiltinTools) {
@@ -27,7 +32,10 @@ function Get-AgentHarnessToolTable {
         }
     }
     if ($Tools) {
-        foreach ($name in $Tools.Keys) { $table[$name] = $Tools[$name] }
+        foreach ($name in $Tools.Keys) {
+            $table[$name] = $Tools[$name]
+            if ($null -ne $CodeModeParallelHandlers) { $CodeModeParallelHandlers.Remove($name) }
+        }
     }
     foreach ($name in $table.Keys) {
         if ($table[$name].Script -isnot [scriptblock]) {

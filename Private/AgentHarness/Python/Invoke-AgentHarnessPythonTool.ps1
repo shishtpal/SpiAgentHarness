@@ -35,7 +35,9 @@ function Invoke-AgentHarnessPythonTool {
     if (-not (Confirm-AgentHarnessAction $Context $description)) { return 'ERROR: the user denied this command.' }
 
     $deadline = [datetime]::UtcNow.AddSeconds($timeout)
-    $runtime = Resolve-AgentHarnessPythonRuntime -WorkingDirectory $Context.Root -Deadline $deadline
+    $options = @{}
+    if ($Context.CodeModeExecution) { $options.CancellationToken = $Context.CodeModeExecution.CancellationToken }
+    $runtime = Resolve-AgentHarnessPythonRuntime -WorkingDirectory $Context.Root -Deadline $deadline @options
     $nativeArguments = @($runtime.Prefix)
     if ($runtime.Kind -eq 'uv') {
         foreach ($package in $packages) { $nativeArguments += @('--with', $package) }
@@ -50,9 +52,10 @@ function Invoke-AgentHarnessPythonTool {
 
     $process = $null
     try {
+        if ($options.CancellationToken) { $options.CancellationToken.ThrowIfCancellationRequested() }
         $process = New-AgentHarnessNativeProcess -Executable $runtime.Executable -ArgumentList $nativeArguments `
             -WorkingDirectory $Context.Root -TimeoutSec $remaining -InputText $Arguments.code
-        while (-not $process.Wait(100)) { }
+        Wait-AgentHarnessNativeProcess -Process $process @options
 
         $snapshot = $process.Snapshot()
         $header = "runtime: $($runtime.Kind)`nstate: $($snapshot.State)`ndeadline: ${timeout} seconds"

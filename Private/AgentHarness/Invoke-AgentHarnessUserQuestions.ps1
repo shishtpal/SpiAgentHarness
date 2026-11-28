@@ -6,15 +6,19 @@ function Invoke-AgentHarnessUserQuestions {
     if (-not (Test-InteractiveConsole)) {
         return '{"cancelled":false,"unavailable":true,"answers":[]}'
     }
+    $consoleOptions = @{}
+    $execution = $Context.CodeModeExecution
+    if ($execution) { $consoleOptions.KeyReader = { Read-AgentHarnessCodeModeConsoleKey -Execution $execution } }
     $answers = [Collections.Generic.List[object]]::new()
     $cancelled = $false
     foreach ($question in $Arguments.questions) {
+        if ($execution -and (Get-AgentHarnessCodeModeStopCode -State $execution)) { break }
         if (-not $Context.NoPromptSound) {
             try { Invoke-Sound } catch { } # Sound failure must not prevent input.
         }
         $value = $null
         if ($question.type -ceq 'text') {
-            $raw = @(Read-InteractiveText -Title $question.title -Description $question.description -ErrorAction Stop 2>&1)
+            $raw = @(Read-InteractiveText -Title $question.title -Description $question.description @consoleOptions -ErrorAction Stop 2>&1)
         }
         else {
             # Numbered labels let distinct options share the same display title.
@@ -22,8 +26,9 @@ function Invoke-AgentHarnessUserQuestions {
             $descriptions = @($question.options | ForEach-Object { [string]$_.description })
             $raw = @(Show-InteractiveMenu -Title $question.title -Description $question.description `
                     -Options $labels -OptionDescriptions $descriptions -MultiSelect:($question.type -ceq 'multi_choice') `
-                    -Filter -ErrorAction Stop 2>&1)
+                    -Filter @consoleOptions -ErrorAction Stop 2>&1)
         }
+        if ($execution -and (Get-AgentHarnessCodeModeStopCode -State $execution)) { break }
 
         # Catch nonterminating errors from replacements retaining Continue preference.
         $inputError = $raw | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | Select-Object -First 1

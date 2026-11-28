@@ -1,4 +1,4 @@
-# CodeMode Phase 04: isolated decision bridge, real protocol adapters, no live HTTP.
+# Isolated CodeMode decision bridge with real protocol adapters and no external HTTP.
 & {
     function Invoke-CodeModeDecisionFixture {
         param(
@@ -29,8 +29,41 @@
     $savedKey = [Environment]::GetEnvironmentVariable($keyName)
     $imagePath = Join-Path $codeModeRoot 'phase04-decision.png'
     $probe = @{ KeyName = $keyName; Requests = [Collections.Generic.List[object]]::new(); Prompts = [Collections.Generic.List[object]]::new() }
-    $saved = & $module { @{ Confirm = ${function:Confirm-AgentHarnessAction}; WebRequest = ${function:Invoke-WebRequest} } }
+    $saved = & $module {
+        @{
+            Confirm = ${function:Confirm-AgentHarnessAction}
+            DecisionHttp = ${function:Invoke-DecisionModelCancellableHttp}
+            WebRequest = ${function:Invoke-WebRequest}
+        }
+    }
     try {
+        # A loopback listener permits a connection but never sends a response. Do not let host proxy settings
+        # route this synthetic request off-machine.
+        $inFlight = & $module {
+            $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+            $source = [Threading.CancellationTokenSource]::new()
+            $priorProxy = [Net.Http.HttpClient]::DefaultProxy
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                [Net.Http.HttpClient]::DefaultProxy = [Net.WebProxy]::new()
+                $listener.Start()
+                $source.CancelAfter(1500)
+                $caught = $null
+                try {
+                    $null = Invoke-DecisionModelRequest -Uri "http://127.0.0.1:$($listener.LocalEndpoint.Port)/decision" `
+                        -ApiKey 'synthetic-loopback-test' -Json '{}' -TimeoutSec 8 -MaxRetries 2 -Log {} -CancellationToken $source.Token
+                }
+                catch { $caught = $_.Exception }
+                @{ Sent = $listener.Pending(); Cancelled = $caught -is [OperationCanceledException]; Elapsed = $timer.Elapsed.TotalSeconds }
+            }
+            finally {
+                $source.Dispose()
+                $listener.Stop()
+                [Net.Http.HttpClient]::DefaultProxy = $priorProxy
+            }
+        }
+        Assert-Harness ($inFlight.Sent -and $inFlight.Cancelled -and $inFlight.Elapsed -lt 5) 'CodeMode decision HTTP cancels an in-flight loopback request before the transport timeout'
+
         [Environment]::SetEnvironmentVariable($keyName, [guid]::NewGuid().ToString('N'))
         & $module {
             param($p)
@@ -48,21 +81,32 @@
                     default { return $false }
                 }
             }
-            function script:Invoke-WebRequest {
-                [CmdletBinding()]
-                param($Method, $Uri, $Headers, $Body, $ContentType, $TimeoutSec, $OperationTimeoutSeconds)
+            function script:Invoke-WebRequest { throw 'Unexpected uncancellable HTTP request in the CodeMode decision fixture.' }
+            function script:Invoke-DecisionModelCancellableHttp {
+                param($Uri, $ApiKey, $Json, $TimeoutSec, [Threading.CancellationToken]$CancellationToken)
                 $p = $script:CodeModeDecisionTestProbe
-                $request = ConvertFrom-Json -InputObject $Body -AsHashtable -NoEnumerate
+                $request = ConvertFrom-Json -InputObject $Json -AsHashtable -NoEnumerate
                 $key = [Environment]::GetEnvironmentVariable($p.KeyName)
                 $p.Requests.Add(@{
-                        Method = $Method; Uri = [string]$Uri; Body = $request; Timeout = $TimeoutSec; ReadTimeout = $OperationTimeoutSeconds
-                        AuthMatches = [bool]($key -and $Headers.Authorization -ceq "Bearer $key")
+                        Uri = [string]$Uri; Body = $request; Timeout = $TimeoutSec
+                        AuthMatches = [bool]($key -and $ApiKey -ceq $key); CanCancel = $CancellationToken.CanBeCanceled
                     })
                 switch ($p.Mode) {
                     'http-failure' {
                         $failure = [Exception]::new('phase04-untrusted-upstream-detail')
                         $failure.Data['Status'] = 503
                         throw $failure
+                    }
+                    'retry-after' {
+                        $failure = [Exception]::new('Synthetic rate limit.')
+                        $failure.Data['Status'] = 429
+                        $failure.Data['RetryAfterSeconds'] = 15
+                        throw $failure
+                    }
+                    'in-flight-deadline' {
+                        $p.Requests[$p.Requests.Count - 1].ObservedCancellation = $CancellationToken.WaitHandle.WaitOne(6000)
+                        if ($CancellationToken.IsCancellationRequested) { throw [OperationCanceledException]::new($CancellationToken) }
+                        throw 'Decision deadline token was not signaled.'
                     }
                     'timeout' { throw [TimeoutException]::new('phase04-untrusted-upstream-detail') }
                 }
@@ -149,8 +193,8 @@ $request = @{
 
             Assert-Harness ($case.Requests.Count -eq 1 -and $case.Chat.Count -eq 2) "$label makes one decision request and no extra chat turn"
             $sent = $case.Requests[0]
-            Assert-Harness ($sent.Uri -ceq $profile.endpoint -and $sent.Body.model -ceq $profile.model -and $sent.Method -eq 'Post' -and
-                $sent.AuthMatches -and $sent.Timeout -in 1..10 -and $sent.ReadTimeout -eq $sent.Timeout) "$label uses the configured endpoint, model, auth and bounded connection/read timeouts"
+            Assert-Harness ($sent.Uri -ceq $profile.endpoint -and $sent.Body.model -ceq $profile.model -and
+                $sent.AuthMatches -and $sent.Timeout -in 1..10 -and $sent.CanCancel) "$label uses the configured endpoint, model, auth and cancellable bounded transport"
             $advertised = ConvertTo-Json -InputObject $case.Chat[0].Body -Depth 30 -Compress
             Assert-Harness ($advertised -cmatch 'Invoke-AgentDecision' -and $case.Chat[0].Body.tools.function.name -notcontains 'phase04_review') "$label advertises the helper without exposing a direct decision tool in Only mode"
             $wireJson = ConvertTo-Json -InputObject $sent.Body -Depth 20 -Compress
@@ -197,6 +241,31 @@ Write-AgentResult -InputObject @(
         Assert-Harness ($case.Result.ok -and $codes -ceq 'DECISION_UNAVAILABLE,DECISION_UNAVAILABLE,INVALID_ARGUMENT,INVALID_ARGUMENT,INVALID_ARGUMENT' -and
             @($rejected | Where-Object { $_.ok -or $null -ne $_.data }).Count -eq 0) 'CodeMode decision rejects unknown or wrong-case names, malformed requests and endpoint overrides'
         Assert-Harness ($case.Requests.Count -eq 0 -and $case.Prompts.Count -eq 1 -and $case.Usage -is [array] -and $case.Usage.Count -eq 0) 'Rejected decision arguments never prompt for provider approval, send evidence or record usage'
+
+        $probe.Mode = 'retry-after'
+        $probe.Requests.Clear()
+        $retry = & $module {
+            $ErrorActionPreference = 'Continue'
+            $source = [Threading.CancellationTokenSource]::new()
+            $logState = @{ Text = $null }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                $caught = $null
+                try {
+                    $null = Invoke-DecisionModelRequest -Uri 'https://phase04.invalid/decisions' -ApiKey 'synthetic-retry-test' `
+                        -Json '{}' -TimeoutSec 5 -MaxRetries 2 -CancellationToken $source.Token -Log {
+                            param($message)
+                            $logState.Text = $message
+                            $source.CancelAfter(250)
+                        }
+                }
+                catch { $caught = $_.Exception }
+                @{ Cancelled = $caught -is [OperationCanceledException]; Log = $logState.Text; Elapsed = $timer.Elapsed.TotalSeconds }
+            }
+            finally { $source.Dispose() }
+        }
+        Assert-Harness ($retry.Cancelled -and $retry.Log -like 'HTTP 429; retrying decision request in 15s.*' -and
+            $retry.Elapsed -lt 5 -and $probe.Requests.Count -eq 1) 'CodeMode decision cancels during Retry-After without a late retry'
 
         $priorPreference = $ErrorActionPreference
         foreach ($failure in @(
@@ -251,6 +320,11 @@ Write-AgentResult -InputObject (Invoke-AgentDecision -Name phase04_review -Argum
         Assert-Harness ($case.Prompts.Count -eq 2 -and $timeoutCode -ceq 'TIMEOUT' -and $case.Requests.Count -eq 0 -and
             $case.Usage.Count -eq 0) 'CodeMode does not send a decision approved after the script deadline'
 
+        $case = Invoke-CodeModeDecisionFixture -Code $decisionCode -Mode in-flight-deadline -Timeout 3
+        $timeoutCode = if ($case.Result.ok) { $case.Result.results[0].error.code } else { $case.Result.error.code }
+        Assert-Harness ($timeoutCode -ceq 'TIMEOUT' -and $case.Requests.Count -eq 1 -and $case.Requests[0].ObservedCancellation -and
+            $case.Usage.Count -eq 0) 'CodeMode signals the decision transport at its deadline and does not deliver a late result or retry'
+
         $screenPackage = Get-Content -LiteralPath (Join-Path $fixture 'Config/decide_screen_target.json') -Raw | ConvertFrom-Json -AsHashtable
         foreach ($profile in $screenPackage.config.profiles.Values) {
             $profile.key_env_var = $keyName
@@ -277,8 +351,9 @@ Write-AgentResult -InputObject (Invoke-AgentDecision -Name phase04_review -Argum
         & $module {
             param($prior)
             ${function:script:Confirm-AgentHarnessAction} = $prior.Confirm
+            ${function:script:Invoke-DecisionModelCancellableHttp} = $prior.DecisionHttp
             if ($prior.WebRequest) { ${function:script:Invoke-WebRequest} = $prior.WebRequest }
-            else { Remove-Item -LiteralPath Function:Invoke-WebRequest }
+            else { Remove-Item -LiteralPath Function:Invoke-WebRequest -ErrorAction SilentlyContinue }
             Remove-Variable -Name CodeModeDecisionTestProbe -Scope Script -ErrorAction SilentlyContinue
         } $saved
         [Environment]::SetEnvironmentVariable($keyName, $savedKey)

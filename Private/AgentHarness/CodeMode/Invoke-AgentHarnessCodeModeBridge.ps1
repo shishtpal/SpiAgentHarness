@@ -1,5 +1,5 @@
 function Invoke-AgentHarnessCodeModeBridge {
-    # Drain queued requests on the host (owner) thread, sequentially. The transaction is host-only.
+    # Dispatch from the owner thread. Only a batch's audited text workers may overlap.
     # Requests are plain data; only strings cross the runspace boundary in either direction.
     param([hashtable]$State, [hashtable]$Context, [hashtable]$Transaction, [switch]$Cancel, [string]$CancelCode = 'CANCELLED')
 
@@ -16,8 +16,21 @@ function Invoke-AgentHarnessCodeModeBridge {
             [Threading.Monitor]::Enter($request.SyncRoot)
             try { $skip = $request.Abandoned } finally { [Threading.Monitor]::Exit($request.SyncRoot) }
             if ($skip) { continue } # The worker stopped waiting; never run a tool nobody will observe.
+            if ($request.Operation -eq 'batch') {
+                try { $json = Invoke-AgentHarnessCodeModeBatch -Request $request -State $State -Context $Context }
+                catch [Management.Automation.PipelineStoppedException] { throw }
+                catch {
+                    $json = ConvertTo-Json -InputObject (New-AgentHarnessCodeModeBatchError $request 'TOOL_FAILED' 'The batch dispatcher failed; no calls were replayed.') -Compress
+                }
+                $null = Complete-AgentHarnessCodeModeRequest -Request $request -Response $json
+                break
+            }
             $envelope = Invoke-AgentHarnessCodeModeNestedCall -Id $id -Name ([string]$request.Name) `
                 -ArgumentsJson ([string]$request.Arguments) -State $State -Context $Context -Operation ([string]$request.Operation) -Transaction $Transaction
+            $stopCode = Get-AgentHarnessCodeModeStopCode -State $State
+            if ($stopCode) {
+                $envelope = New-AgentHarnessCodeModeBatchError $request $stopCode 'CodeMode stopped before this reply. Tool effects may already have occurred; the call was not replayed.'
+            }
         }
         try { $json = ConvertTo-Json -InputObject $envelope -Depth 100 -Compress -WarningAction Stop -ErrorAction Stop }
         catch {
@@ -40,5 +53,15 @@ function Invoke-AgentHarnessCodeModeBridge {
             }
         }
         $null = Complete-AgentHarnessCodeModeRequest -Request $request -Response $json
+        if (-not $Cancel) { break }
     }
+}
+
+function Close-AgentHarnessCodeModeQueue {
+    param([hashtable]$State, [hashtable]$Context, [string]$Code = 'CANCELLED')
+
+    # Use the same gate as enqueue; no new waiter can race the drain or wake a disposed event.
+    [Threading.Monitor]::Enter($State.SyncRoot)
+    try { $State.Closed = $true } finally { [Threading.Monitor]::Exit($State.SyncRoot) }
+    Invoke-AgentHarnessCodeModeBridge -State $State -Context $Context -Cancel -CancelCode $Code
 }

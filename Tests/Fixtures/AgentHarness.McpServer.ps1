@@ -82,6 +82,7 @@ try {
             }
             $reply = Get-FixtureReply $message
             if ($reply) { [Console]::WriteLine($reply) }
+            if ($Mode -eq 'cancel-write' -and $message.method -eq 'server/discover') { Start-Sleep -Seconds 8 }
         }
     }
     else {
@@ -94,6 +95,7 @@ try {
             $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $false, 4096, $true)
             try {
                 $requestLine = $reader.ReadLine()
+                $message = $null
                 $headers = @{}
                 while ($line = $reader.ReadLine()) {
                     $pair = $line.Split(':', 2); $headers[$pair[0]] = $pair[1].Trim()
@@ -119,7 +121,15 @@ try {
                 $bytes = [Text.Encoding]::UTF8.GetBytes($body)
                 $sessionHeader = if ($Mode -eq 'legacy') { "Mcp-Session-Id: fixture-session`r`n" } else { '' }
                 $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`nContent-Type: $type`r`nContent-Length: $($bytes.Length)`r`n${sessionHeader}Connection: close`r`n`r`n")
-                $stream.Write($head, 0, $head.Length); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush()
+                $stream.Write($head, 0, $head.Length)
+                if ($Mode -eq 'cancel-late' -and $message.method -eq 'tools/call' -and $message.params.arguments.text -eq 'pause-body') {
+                    # Publish headers but keep an SSE read pending until after the test deadline.
+                    $stream.Flush()
+                    [IO.File]::WriteAllText(($LogPath + '.headers'), 'sent')
+                    Start-Sleep -Seconds 3
+                    [IO.File]::WriteAllText(($LogPath + '.late'), 'attempted')
+                }
+                $stream.Write($bytes, 0, $bytes.Length); $stream.Flush()
             }
             catch { } # Clients intentionally disconnect in timeout and malformed-response tests.
             finally { $reader.Dispose(); $stream.Dispose(); $client.Dispose() }

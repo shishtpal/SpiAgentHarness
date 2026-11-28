@@ -2,14 +2,19 @@ function Invoke-AgentHarnessMcpTool {
     param([hashtable]$Binding, [hashtable]$Arguments, [hashtable]$Context)
 
     $ErrorActionPreference = 'Stop'
+    $execution = $Context.CodeModeExecution
+    Assert-AgentHarnessMcpExecution $execution
     $connection = $Binding.Connection
     if (-not $Binding.AutoApprove) {
         $details = Protect-AgentHarnessMcpText -Text ($Arguments | ConvertTo-Json -Depth 100) -Connection $connection
-        if (-not (Confirm-AgentHarnessAction -Ctx $Context -Description "MCP server: $($connection.Name)`nTool: $($Binding.OriginalName)`n$details")) {
+        Assert-AgentHarnessMcpExecution $execution
+        $approved = Confirm-AgentHarnessAction -Ctx $Context -Description "MCP server: $($connection.Name)`nTool: $($Binding.OriginalName)`n$details"
+        Assert-AgentHarnessMcpExecution $execution
+        if (-not $approved) {
             return 'Denied: MCP tool was not executed.'
         }
     }
-    $result = Invoke-AgentHarnessMcpRequest -Connection $connection -Method 'tools/call' -Parameters @{
+    $result = Invoke-AgentHarnessMcpRequest -Connection $connection -Method 'tools/call' -Execution $execution -Parameters @{
         name = $Binding.OriginalName; arguments = $Arguments
     }
     if ($result.resultType -eq 'input_required') { return 'ERROR: MCP server requested an unsupported client interaction. Sampling, roots, and elicitation are not enabled.' }

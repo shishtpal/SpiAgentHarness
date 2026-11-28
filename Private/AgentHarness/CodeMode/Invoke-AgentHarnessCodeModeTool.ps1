@@ -1,7 +1,7 @@
 function Invoke-AgentHarnessCodeModeTool {
     # CodeMode: run approved raw PowerShell in a fresh, dedicated runspace; nested tool calls use the host bridge.
     # This is trusted execution with host-account privileges, not a sandbox.
-    param([hashtable]$Arguments, [hashtable]$Context)
+    param([hashtable]$Arguments, [hashtable]$Context, [Threading.CancellationToken]$CancellationToken = [Threading.CancellationToken]::None)
 
     $ErrorActionPreference = 'Stop'
     $defaultTimeout = 60
@@ -31,85 +31,96 @@ function Invoke-AgentHarnessCodeModeTool {
         return New-AgentHarnessCodeModeError 'INVALID_ARGUMENT' ("PowerShell syntax error; no code was executed. " + ($messages -join '; '))
     }
 
+    if ($CancellationToken.IsCancellationRequested) { return New-AgentHarnessCodeModeError 'CANCELLED' 'CodeMode was cancelled before execution; no code was run.' }
     $approval = "run CodeMode PowerShell in a fresh runspace (deadline ${timeout}s, FullLanguage, not sandboxed): $($Arguments.description.Trim())`n$($Arguments.code)"
-    if (-not (Confirm-AgentHarnessAction $Context $approval)) {
+    $approved = Confirm-AgentHarnessAction $Context $approval
+    if ($CancellationToken.IsCancellationRequested) { return New-AgentHarnessCodeModeError 'CANCELLED' 'CodeMode was cancelled before execution; no code was run.' }
+    if (-not $approved) {
         return New-AgentHarnessCodeModeError 'APPROVAL_DENIED' 'The user denied this script; no code was executed.'
     }
 
     $limit = if ($Context.MaxToolOutputChars) { [int]$Context.MaxToolOutputChars } else { 8000 }
+    $nestedLimit = [int][Math]::Min([int]::MaxValue, [Math]::Max(65536L, 4L * $limit))
+    $deadline = [datetime]::UtcNow.AddSeconds($timeout)
+    $deadlineControl = [Threading.CancellationTokenSource]::new($timeout * 1000)
+    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($CancellationToken, $deadlineControl.Token)
+    $execution = @{ DeadlineUtc = $deadline; CancellationToken = $cancel.Token; DeadlineToken = $deadlineControl.Token;
+        ShellProcessIds = [Collections.Generic.List[string]]::new() }
     $state = [hashtable]::Synchronized(@{
             Results = [Collections.Generic.List[string]]::new()
             ResultChars = 0
-            MaxResultChars = [Math]::Max(65536, $limit * 4)
+            MaxResultChars = $nestedLimit
             Progress = [Collections.Concurrent.ConcurrentQueue[string]]::new()
-            # Phase 02 tool bridge: plain-data requests drained by this (owner) thread.
+            ProgressEnabled = -not $Context.Quiet
+            NextProgressTick = 0L
+            # Only the collector and plain-data bridge are shared with the script.
             Requests = [Collections.Concurrent.ConcurrentQueue[object]]::new()
             Wake = [Threading.AutoResetEvent]::new($false)
             Closed = $false
-            DeadlineUtc = [datetime]::UtcNow.AddSeconds($timeout)
+            DeadlineUtc = $deadline
+            DeadlineToken = $execution.DeadlineToken
+            CancellationToken = $execution.CancellationToken
             ToolCalls = 0
             MaxToolCalls = 100
-            MaxNestedResultChars = [Math]::Max(65536, $limit * 4)
+            MaxNestedResultChars = $nestedLimit
             Redirected = $false
         })
-    $store = $Context.CodeModeState
-    $transaction = if ($store) { New-AgentHarnessCodeModeStateTransaction -Store $store }
-    $enableDecision = @(Get-AgentHarnessCodeModeDecisionNames -Context $Context).Count -gt 0
-    $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
-    $iss.LanguageMode = [Management.Automation.PSLanguageMode]::FullLanguage
-    $iss.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new('__AgentCodeModeState', $state, 'CodeMode collector', 'ReadOnly'))
-    foreach ($helper in (Get-AgentHarnessCodeModeHelpers -EnableState:($null -ne $transaction) -EnableDecision:$enableDecision).GetEnumerator()) {
-        $iss.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($helper.Key, $helper.Value))
-    }
-
-    $runspace = $null; $ps = $null; $async = $null; $output = $null
+    $runspace = $null; $ps = $null; $inputData = $null; $output = $null
+    $run = @{ Pipeline = $null; Async = $null; Stop = $null; Observed = $false }
     $status = 'completed'; $errorInfo = $null; $abandoned = $false
+    $stopCode = $null; $finished = $false
+    $priorExecution = $Context.CodeModeExecution
+    $hadExecution = $Context.ContainsKey('CodeModeExecution')
     $timer = [Diagnostics.Stopwatch]::StartNew()
     try {
+        $Context.CodeModeExecution = $execution
+        $store = $Context.CodeModeState
+        $transaction = if ($store) { New-AgentHarnessCodeModeStateTransaction -Store $store }
+        $enableDecision = @(Get-AgentHarnessCodeModeDecisionNames -Context $Context).Count -gt 0
+        $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+        $iss.LanguageMode = [Management.Automation.PSLanguageMode]::FullLanguage
+        $iss.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new('__AgentCodeModeState', $state, 'CodeMode collector', 'ReadOnly'))
+        foreach ($helper in (Get-AgentHarnessCodeModeHelpers -EnableState:($null -ne $transaction) -EnableDecision:$enableDecision).GetEnumerator()) {
+            $iss.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($helper.Key, $helper.Value))
+        }
         # No host argument: interactive host prompts fail instead of waiting for input.
         $runspace = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
         $runspace.Open()
         $null = $runspace.SessionStateProxy.Path.SetLocation([Management.Automation.WildcardPattern]::Escape($Context.Root))
         $ps = [PowerShell]::Create()
+        $run.Pipeline = $ps
         $ps.Runspace = $runspace
         $null = $ps.AddScript($Arguments.code)
         $output = [Management.Automation.PSDataCollection[psobject]]::new()
         $inputData = [Management.Automation.PSDataCollection[psobject]]::new()
         $inputData.Complete()
-        $deadline = [datetime]::UtcNow.AddSeconds($timeout)
-        $state.DeadlineUtc = $deadline
-        $async = $ps.BeginInvoke($inputData, $output)
-        $handles = [Threading.WaitHandle[]]@($async.AsyncWaitHandle, $state.Wake)
-        while ([Threading.WaitHandle]::WaitAny($handles, 100) -ne 0) {
-            Write-AgentHarnessCodeModeProgress -State $state -Context $Context
-            Invoke-AgentHarnessCodeModeBridge -State $state -Context $Context -Transaction $transaction
-            if ([datetime]::UtcNow -ge $deadline) {
-                $status = 'timed_out'
-                $stop = $ps.BeginStop($null, $null)
-                if (-not $stop.AsyncWaitHandle.WaitOne(2000)) { $abandoned = $true }
-                break
+        if (-not (Get-AgentHarnessCodeModeStopCode -State $state)) {
+            $run.Async = $ps.BeginInvoke($inputData, $output)
+            $handles = [Threading.WaitHandle[]]@($run.Async.AsyncWaitHandle, $cancel.Token.WaitHandle, $state.Wake)
+            while (-not (Get-AgentHarnessCodeModeStopCode -State $state)) {
+                if ([Threading.WaitHandle]::WaitAny($handles, 50) -lt 2) { break }
+                if (Get-AgentHarnessCodeModeStopCode -State $state) { break }
+                Write-AgentHarnessCodeModeProgress -State $state -Context $Context
+                Invoke-AgentHarnessCodeModeBridge -State $state -Context $Context -Transaction $transaction
             }
         }
-        # A completion observed after the deadline (e.g. after a slow host request) must not commit state.
-        if ([datetime]::UtcNow -ge $deadline) { $status = 'timed_out' }
-        Write-AgentHarnessCodeModeProgress -State $state -Context $Context
-        $state.Closed = $true
-        Invoke-AgentHarnessCodeModeBridge -State $state -Context $Context -Cancel -CancelCode $(if ($status -eq 'timed_out') { 'TIMEOUT' } else { 'CANCELLED' })
-        if ($status -eq 'timed_out') {
-            $message = if ($abandoned) {
-                "Script exceeded ${timeout}s and did not stop cooperatively; the runspace was abandoned and may keep running until its current .NET or native call returns."
-            }
-            else { "Script exceeded ${timeout}s and was stopped cooperatively." }
-            $errorInfo = [ordered]@{ code = 'TIMEOUT'; message = $message; retryable = $false }
+        # Close admission before stopping the script, then resolve every queued waiter.
+        $stopCode = Get-AgentHarnessCodeModeStopCode -State $state
+        Close-AgentHarnessCodeModeQueue -State $state -Context $Context -Code ($stopCode ?? 'CANCELLED')
+        if ($stopCode) {
+            $abandoned = -not (Stop-AgentHarnessCodeModePipelines -Runs @($run))
+            $status = if ($stopCode -eq 'TIMEOUT') { 'timed_out' } else { 'cancelled' }
+            $errorInfo = New-AgentHarnessCodeModeStopError -Code $stopCode -Seconds $timeout -CleanupPending:($abandoned -or $state.WorkerCleanupPending)
         }
         else {
-            try { $null = $ps.EndInvoke($async) }
+            $run.Observed = $true
+            try { $null = $ps.EndInvoke($run.Async) }
             catch {
                 $status = 'failed'
                 $inner = $_.Exception
                 while ($inner -is [Management.Automation.MethodInvocationException] -and $inner.InnerException) { $inner = $inner.InnerException }
                 $errorInfo = [ordered]@{ code = 'SCRIPT_FAILED'; message = $inner.Message; retryable = $false }
-                if ($inner.Message -match '^(SERIALIZATION_FAILED|BUDGET_EXCEEDED|STATE_INVALID_KEY|STATE_INVALID_VALUE|STATE_QUOTA_EXCEEDED|STATE_UNAVAILABLE): (.*)$') {
+                if ($inner.Message -match '^(SERIALIZATION_FAILED|INVALID_ARGUMENT|BUDGET_EXCEEDED|STATE_INVALID_KEY|STATE_INVALID_VALUE|STATE_QUOTA_EXCEEDED|STATE_UNAVAILABLE): (.*)$') {
                     # Helper-raised failures carry their own stable code; helper line numbers are not script lines.
                     $errorInfo.code = $Matches[1]; $errorInfo.message = $Matches[2]
                 }
@@ -122,27 +133,47 @@ function Invoke-AgentHarnessCodeModeTool {
             $status = 'failed'
             $errorInfo = [ordered]@{ code = 'STATE_ROLLED_BACK'; message = 'The script emitted errors or received user guidance. Staged state changes were discarded.'; retryable = $false }
         }
+        Write-AgentHarnessCodeModeProgress -State $state -Context $Context
         $timer.Stop()
         $succeeded = $false
         $render = @{ DurationMs = $timer.ElapsedMilliseconds; State = $state; Output = $output; Streams = $ps.Streams; Limit = $limit }
+        if ($abandoned) { $render.Output = $null; $render.Streams = @{} }
         $result = Format-AgentHarnessCodeModeResult @render -Status $status -ErrorInfo $errorInfo -Succeeded ([ref]$succeeded)
+        $finished = $true
         if ($succeeded -and $transaction.Dirty) {
+            $stopCode = Get-AgentHarnessCodeModeStopCode -State $state
+            if ($stopCode) {
+                $status = if ($stopCode -eq 'TIMEOUT') { 'timed_out' } else { 'cancelled' }
+                return Format-AgentHarnessCodeModeResult @render -Status $status -ErrorInfo (New-AgentHarnessCodeModeStopError -Code $stopCode -Seconds $timeout)
+            }
             $commitError = Complete-AgentHarnessCodeModeStateCommit -Store $store -Transaction $transaction
             if ($commitError) { return Format-AgentHarnessCodeModeResult @render -Status failed -ErrorInfo $commitError }
         }
         $result
     }
     finally {
-        $state.Closed = $true
-        try { Invoke-AgentHarnessCodeModeBridge -State $state -Context $Context -Cancel } catch { }
-        if (-not $abandoned) { $state.Wake.Dispose() }
-        if (-not $abandoned) {
-            if ($null -ne $ps) { $ps.Dispose() }
-            if ($null -ne $runspace) { $runspace.Dispose() }
+        if (-not $finished -or $stopCode) {
+            try { $cancel.Cancel() } catch { Write-Warning 'A CodeMode cancellation callback failed; cleanup is continuing.' -WarningAction Continue }
+            foreach ($id in $execution.ShellProcessIds) {
+                if ($Context.ShellProcesses -and $Context.ShellProcesses[$id]) { $Context.ShellProcesses[$id].Stop() }
+            }
         }
-        elseif ($null -ne $runspace) {
-            try { $runspace.CloseAsync() } catch { }
-        }
-        if ($null -ne $output) { $output.Dispose() }
+        if ($hadExecution) { $Context.CodeModeExecution = $priorExecution }
+        else { $Context.Remove('CodeModeExecution') }
+        if (-not $state.Closed) { Close-AgentHarnessCodeModeQueue -State $state -Context $Context }
+        $runs = @()
+        if ($run.Pipeline) { $runs = @($run) }
+        if (-not $finished -and -not $abandoned) { $abandoned = -not (Stop-AgentHarnessCodeModePipelines -Runs $runs) }
+        Close-AgentHarnessCodeModePipelines -Runs $runs -Resources @($output, $inputData, $runspace, $state.Wake, $cancel, $deadlineControl) -Deferred:$abandoned
     }
+}
+
+function New-AgentHarnessCodeModeStopError {
+    param([string]$Code, [int]$Seconds, [switch]$CleanupPending)
+
+    $message = if ($Code -eq 'TIMEOUT') { "Script exceeded ${Seconds}s" } else { 'Script was cancelled' }
+    if ($CleanupPending) { $message += ' and did not stop cooperatively. Cleanup is pending; a .NET or native call may still be running.' }
+    elseif ($Code -eq 'TIMEOUT') { $message += ' and was stopped cooperatively.' }
+    else { $message += ' and further dispatch stopped.' }
+    [ordered]@{ code = $Code; message = $message; retryable = $false }
 }

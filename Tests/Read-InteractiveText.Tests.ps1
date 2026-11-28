@@ -35,6 +35,8 @@ try {
         (New-TextKey -Char 'b'), (New-TextKey -Key Enter))
     $answer = Read-InteractiveText -Title 'Name?' -Description 'For the header.' -KeyReader (New-TextReader $keys)
     Assert-Text ($answer -ceq ' Ab') 'Text input ignores blank submissions, edits with Backspace and preserves actual whitespace'
+    $blank = Read-InteractiveText -Title 'Allow?' -Description 'Context' -AllowEmpty -KeyReader (New-TextReader @((New-TextKey -Key Enter)))
+    Assert-Text ($blank -is [string] -and $blank.Length -eq 0) 'Opt-in approval input allows Enter to submit an empty denial'
     $rendered = & $module { $script:Rendered -join "`n" }
     Assert-Text ($rendered.Contains('Name?') -and $rendered.Contains('For the header.') -and $rendered.Contains('[ESC]')) 'Title, description and keyboard hints render'
     $answer = Read-InteractiveText -Title 'Name?' -Description 'Context' -KeyReader (New-TextReader @((New-TextKey -Char 'A'), (New-TextKey -Key Escape)))

@@ -1,10 +1,15 @@
 function Invoke-AgentHarnessMcpHttp {
-    param([hashtable]$Connection, [hashtable]$Message, [Diagnostics.Stopwatch]$Timer, [switch]$Notification)
+    param([hashtable]$Connection, [hashtable]$Message, [Diagnostics.Stopwatch]$Timer, [switch]$Notification, [hashtable]$Execution, [hashtable]$Dispatch)
 
     $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post, $Connection.Url)
     $response = $null; $reader = $null
-    $remaining = [Math]::Max(1, [Math]::Min([int]::MaxValue, ($Connection.TimeoutSec * 1000.0 - $Timer.Elapsed.TotalMilliseconds)))
-    $cancel = [Threading.CancellationTokenSource]::new([int]$remaining)
+    $remaining = $Connection.TimeoutSec * 1000.0 - $Timer.Elapsed.TotalMilliseconds
+    if ($Execution) {
+        $remaining = [Math]::Min($remaining, ($Execution.DeadlineUtc - [datetime]::UtcNow).TotalMilliseconds)
+        $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($Execution.CancellationToken, [Threading.CancellationToken]::None)
+    }
+    else { $cancel = [Threading.CancellationTokenSource]::new() }
+    $cancel.CancelAfter([int][Math]::Max(1, [Math]::Ceiling($remaining)))
     try {
         foreach ($key in $Connection.Headers.Keys) { $null = $request.Headers.TryAddWithoutValidation($key, [string]$Connection.Headers[$key]) }
         $null = $request.Headers.TryAddWithoutValidation('Accept', 'application/json, text/event-stream')
@@ -36,7 +41,10 @@ function Invoke-AgentHarnessMcpHttp {
             }
         }
         $request.Content = [Net.Http.StringContent]::new(($Message | ConvertTo-Json -Depth 100 -Compress), [Text.Encoding]::UTF8, 'application/json')
-        $response = Wait-AgentHarnessMcpTask -Task ($Connection.HttpClient.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cancel.Token)) -Timer $Timer -TimeoutSec $Connection.TimeoutSec
+        Assert-AgentHarnessMcpExecution $Execution
+        if ($cancel.IsCancellationRequested) { throw [TimeoutException]::new('MCP HTTP deadline exceeded.') }
+        $Dispatch.Started = $true
+        $response = Wait-AgentHarnessMcpTask -Task ($Connection.HttpClient.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cancel.Token)) -Timer $Timer -TimeoutSec $Connection.TimeoutSec -Execution $Execution
         if ($response.Headers.Contains('Mcp-Session-Id') -and $Connection.ProtocolVersion -ne '2026-07-28') {
             $Connection.SessionId = @($response.Headers.GetValues('Mcp-Session-Id'))[0]
         }
@@ -50,18 +58,21 @@ function Invoke-AgentHarnessMcpHttp {
             $ex.Data['HttpStatus'] = [int]$response.StatusCode
             throw $ex
         }
-        $stream = Wait-AgentHarnessMcpTask -Task ($response.Content.ReadAsStreamAsync()) -Timer $Timer -TimeoutSec $Connection.TimeoutSec
+        Assert-AgentHarnessMcpExecution $Execution
+        $stream = Wait-AgentHarnessMcpTask -Task ($response.Content.ReadAsStreamAsync()) -Timer $Timer -TimeoutSec $Connection.TimeoutSec -Execution $Execution
         $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8)
         if ($type -eq 'text/event-stream') {
             $boundedReader = New-AgentHarnessMcpReader -Reader $reader -MaxResponseChars $Connection.MaxResponseChars
-            $result = Read-AgentHarnessMcpResponse -Reader $boundedReader -Connection $Connection -Id $Message.id -Timer $Timer -Sse
+            $result = Read-AgentHarnessMcpResponse -Reader $boundedReader -Connection $Connection -Id $Message.id -Timer $Timer -Sse -Execution $Execution -Dispatch $Dispatch -ReadToken $cancel.Token
         }
         else {
             # Read in bounded chunks; do not buffer an arbitrary HTTP body.
             $buffer = [char[]]::new(4096)
             $text = [Text.StringBuilder]::new()
             while ($true) {
-                $count = Wait-AgentHarnessMcpTask -Task ($reader.ReadAsync($buffer, 0, $buffer.Length)) -Timer $Timer -TimeoutSec $Connection.TimeoutSec
+                Assert-AgentHarnessMcpExecution $Execution
+                $readTask = [SpiAgentHarness.McpLineReader]::ReadAsync($reader, $buffer, $cancel.Token)
+                $count = Wait-AgentHarnessMcpTask -Task $readTask -Timer $Timer -TimeoutSec $Connection.TimeoutSec -Execution $Execution
                 if (-not $count) { break }
                 if ($text.Length + $count -gt $Connection.MaxResponseChars) { throw 'MCP response exceeded MaxResponseChars.' }
                 $null = $text.Append($buffer, 0, $count)
@@ -80,6 +91,12 @@ function Invoke-AgentHarnessMcpHttp {
         if (-not $response.IsSuccessStatusCode -and -not $result.ContainsKey('error')) { throw "MCP HTTP status $([int]$response.StatusCode)." }
         if (-not $response.IsSuccessStatusCode) { $result['__HttpStatus'] = [int]$response.StatusCode }
         return $result
+    }
+    catch [Management.Automation.PipelineStoppedException] { throw }
+    catch {
+        Assert-AgentHarnessMcpExecution $Execution
+        if ($cancel.IsCancellationRequested) { throw [TimeoutException]::new('MCP HTTP deadline exceeded.') }
+        throw
     }
     finally {
         $cancel.Cancel()

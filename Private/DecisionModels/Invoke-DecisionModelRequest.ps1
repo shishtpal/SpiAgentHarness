@@ -1,14 +1,17 @@
 function Invoke-DecisionModelRequest {
     param(
         [string]$Uri, [string]$ApiKey, [string]$Json,
-        [int]$TimeoutSec, [int]$MaxRetries, [scriptblock]$Log, [datetime]$DeadlineUtc = [datetime]::MaxValue
+        [int]$TimeoutSec, [int]$MaxRetries, [scriptblock]$Log, [datetime]$DeadlineUtc = [datetime]::MaxValue,
+        [Threading.CancellationToken]$CancellationToken = [Threading.CancellationToken]::None
     )
 
-    $headers = @{ Authorization = "Bearer $ApiKey" }
     $bounded = $PSBoundParameters.ContainsKey('DeadlineUtc')
+    $cancellable = $PSBoundParameters.ContainsKey('CancellationToken')
+    if (-not $cancellable) { $headers = @{ Authorization = "Bearer $ApiKey" } }
     # Newer web cmdlets separate connection and read timeouts. PowerShell 7.0 only has TimeoutSec.
-    $hasReadTimeout = $bounded -and (Get-Command Invoke-WebRequest).Parameters.ContainsKey('OperationTimeoutSeconds')
+    $hasReadTimeout = $bounded -and -not $cancellable -and (Get-Command Invoke-WebRequest).Parameters.ContainsKey('OperationTimeoutSeconds')
     for ($attempt = 0; $attempt -le $MaxRetries; $attempt++) {
+        if ($CancellationToken.IsCancellationRequested) { throw [OperationCanceledException]::new($CancellationToken) }
         $requestTimeout = $TimeoutSec
         if ($bounded) {
             $seconds = [Math]::Floor(($DeadlineUtc - [datetime]::UtcNow).TotalSeconds)
@@ -18,8 +21,15 @@ function Invoke-DecisionModelRequest {
         $timeouts = @{ TimeoutSec = $requestTimeout }
         if ($hasReadTimeout) { $timeouts.OperationTimeoutSeconds = $requestTimeout }
         try {
-            $http = Invoke-WebRequest -Method Post -Uri $Uri -Headers $headers -Body $Json `
-                -ContentType 'application/json; charset=utf-8' @timeouts -ErrorAction Stop
+            if ($cancellable) {
+                $http = Invoke-DecisionModelCancellableHttp -Uri $Uri -ApiKey $ApiKey -Json $Json `
+                    -TimeoutSec $requestTimeout -CancellationToken $CancellationToken
+                $CancellationToken.ThrowIfCancellationRequested()
+            }
+            else {
+                $http = Invoke-WebRequest -Method Post -Uri $Uri -Headers $headers -Body $Json `
+                    -ContentType 'application/json; charset=utf-8' @timeouts -ErrorAction Stop
+            }
             # Hashtable parsing preserves case-sensitive JSON keys, unlike PSCustomObject parsing.
             # Reject array roots before conversion can unwrap a one-item array into an object.
             if (-not ([string]$http.Content).TrimStart().StartsWith('{', [StringComparison]::Ordinal)) {
@@ -36,7 +46,8 @@ function Invoke-DecisionModelRequest {
             return $response
         }
         catch {
-            if ($bounded) {
+            if ($CancellationToken.IsCancellationRequested) { throw [OperationCanceledException]::new($CancellationToken) }
+            if ($bounded -or $cancellable) {
                 for ($cause = $_.Exception; $null -ne $cause; $cause = $cause.InnerException) {
                     if ($cause -is [Management.Automation.PipelineStoppedException]) { throw }
                     if ($cause -is [TimeoutException] -or $cause -is [OperationCanceledException] -or
@@ -47,7 +58,10 @@ function Invoke-DecisionModelRequest {
             }
             $status = 0
             $retryAfter = $null
-            if ($_.Exception.Data.Contains('Status')) { $status = [int]$_.Exception.Data['Status'] }
+            if ($_.Exception.Data.Contains('Status')) {
+                $status = [int]$_.Exception.Data['Status']
+                $retryAfter = $_.Exception.Data['RetryAfterSeconds']
+            }
             elseif ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) {
                 $status = [int]$_.Exception.Response.StatusCode
                 try {
@@ -62,7 +76,14 @@ function Invoke-DecisionModelRequest {
                 else { [int][Math]::Min([Math]::Pow(2, $attempt + 1), 30) }
                 if (-not $bounded -or ($DeadlineUtc - [datetime]::UtcNow).TotalSeconds -ge ($delay + 1)) {
                     & $Log "HTTP $status; retrying decision request in ${delay}s." 'Yellow'
-                    Start-Sleep -Seconds $delay
+                    if ($cancellable) {
+                        $timer = [Diagnostics.Stopwatch]::StartNew()
+                        while ($timer.Elapsed.TotalSeconds -lt $delay) {
+                            $waitMs = [int][Math]::Clamp($delay * 1000 - $timer.ElapsedMilliseconds, 1, 50)
+                            if ($CancellationToken.WaitHandle.WaitOne($waitMs)) { throw [OperationCanceledException]::new($CancellationToken) }
+                        }
+                    }
+                    else { Start-Sleep -Seconds $delay }
                     continue
                 }
             }

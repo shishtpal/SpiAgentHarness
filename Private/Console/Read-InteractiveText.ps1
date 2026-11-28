@@ -2,14 +2,16 @@ function Read-InteractiveText {
     param(
         [Parameter(Mandatory)][string]$Title,
         [Parameter(Mandatory)][string]$Description,
-        [scriptblock]$KeyReader
+        [scriptblock]$KeyReader,
+        [switch]$AllowEmpty
     )
 
     $readKey = if ($KeyReader) { $KeyReader } else { { [Console]::ReadKey($true) } }
     $text = [Text.StringBuilder]::new()
     Write-Host $Title -ForegroundColor Cyan
     Write-Host $Description
-    Write-Host '[TYPE] Answer  [BACKSPACE] Erase  [ENTER] Submit nonblank answer  [ESC] Cancel' -ForegroundColor DarkGray
+    $submit = if ($AllowEmpty) { 'Submit' } else { 'Submit nonblank answer' }
+    Write-Host "[TYPE] Answer  [BACKSPACE] Erase  [ENTER] $submit  [ESC] Cancel" -ForegroundColor DarkGray
     Write-Host '> ' -NoNewline
     $cursorOriginal = $null
     try {
@@ -19,7 +21,7 @@ function Read-InteractiveText {
             if ($null -eq $key -or $key.Key -eq 'Escape') { Write-Host ''; return $null }
             switch ($key.Key) {
                 'Enter' {
-                    if (-not [string]::IsNullOrWhiteSpace($text.ToString())) {
+                    if ($AllowEmpty -or -not [string]::IsNullOrWhiteSpace($text.ToString())) {
                         Write-Host ''
                         return $text.ToString()
                     }

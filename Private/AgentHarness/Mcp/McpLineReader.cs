@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace SpiAgentHarness
@@ -20,14 +21,19 @@ namespace SpiAgentHarness
             this.limit = limit;
         }
 
-        public async Task<string> ReadLineAsync()
+        public static Task<int> ReadAsync(StreamReader reader, char[] buffer, CancellationToken token)
+        {
+            return reader.ReadAsync(buffer.AsMemory(), token).AsTask();
+        }
+
+        public async Task<string> ReadLineAsync(CancellationToken token)
         {
             var line = new StringBuilder();
             while (true)
             {
                 if (position == count)
                 {
-                    count = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+                    count = await reader.ReadAsync(buffer.AsMemory(), token).ConfigureAwait(false);
                     position = 0;
                     if (count == 0)
                         return line.Length == 0 ? null : line.ToString().TrimEnd('\r');

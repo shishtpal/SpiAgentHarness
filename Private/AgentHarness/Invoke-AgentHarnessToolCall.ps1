@@ -32,6 +32,7 @@ function Invoke-AgentHarnessToolCall {
             elseif ($null -eq $parsed.content) { $metric.content_type = 'null-or-missing' }
             else { $metric.content_type = $parsed.content.GetType().Name }
             Write-AgentHarnessPayloadDiagnostic -Context $Context -Data $metric
+            if ($Context.CodeModeExecution) { $Context.CodeModeExecution.CancellationToken.ThrowIfCancellationRequested() }
             # External scriptblocks can retain their caller's Continue preference.
             $raw = @(& $tool.Script $parsed $Context 2>&1)
             $toolError = $raw | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | Select-Object -First 1
@@ -75,6 +76,7 @@ function Invoke-AgentHarnessToolCall {
                 }
             }
         }
+        catch [Management.Automation.PipelineStoppedException] { throw }
         catch { $result = "ERROR: $($_.Exception.Message)"; $multimodal = $null }
     }
 

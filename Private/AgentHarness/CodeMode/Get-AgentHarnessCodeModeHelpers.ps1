@@ -27,6 +27,7 @@ end {
     $collector = $__AgentCodeModeState
     [System.Threading.Monitor]::Enter($collector.SyncRoot)
     try {
+        if ($collector.Closed) { return }
         if ($collector.ResultChars + $json.Length -gt $collector.MaxResultChars) {
             throw "BUDGET_EXCEEDED: explicit results exceed $($collector.MaxResultChars) JSON characters."
         }
@@ -43,6 +44,18 @@ param(
     [Parameter(Position = 1)][AllowNull()][object]$Arguments
 )
 Invoke-AgentCodeModeRequest -Name $Name -Arguments $Arguments
+'@
+        'Invoke-AgentTools' = @'
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true, Position = 0)][AllowEmptyCollection()][object]$Calls,
+    [ValidateRange(1, 8)][int]$ThrottleLimit = 4
+)
+if ($Calls -isnot [array]) { throw 'INVALID_ARGUMENT: Calls must be an array of {name, arguments} entries.' }
+if ($Calls.Count -gt 100) { throw 'BUDGET_EXCEEDED: A batch cannot contain more than 100 bridge slots; no calls ran.' }
+$r = Invoke-AgentCodeModeRequest -Name 'Invoke-AgentTools' -Operation batch -Arguments @{ calls = $Calls; throttle = $ThrottleLimit }
+if (-not $r.ok) { throw "$($r.error.code): $($r.error.message)" }
+, $r.data
 '@
         'Find-AgentTool' = @'
 [CmdletBinding()]
@@ -66,6 +79,7 @@ $r.data
 '@
         # Reuse the repository's plain JSON decoder for discovery: schema strings must not become dates.
         'ConvertFrom-AgentHarnessContextElement' = ${function:ConvertFrom-AgentHarnessContextElement}.ToString()
+        'Get-AgentHarnessCodeModeStopCode' = ${function:Get-AgentHarnessCodeModeStopCode}.ToString()
         'Invoke-AgentCodeModeRequest' = @'
 param([string]$Name, [object]$Arguments, [string]$Operation = 'invoke')
 # Queue a plain-data request for the host thread and wait cancellably for its JSON envelope.
@@ -87,12 +101,19 @@ $request = [hashtable]::Synchronized(@{
         Id = $id; Name = $Name; Arguments = $json; Operation = $Operation; Response = $null; Done = $false; Abandoned = $false
         Signal = [System.Threading.ManualResetEventSlim]::new($false)
     })
-if ($bridge.Closed) { return & $fail 'CANCELLED' 'The CodeMode execution is shutting down; the tool was not run.' }
-$bridge.Requests.Enqueue($request)
-$null = $bridge.Wake.Set()
 try {
-    while (-not $request.Signal.Wait(100)) {
-        $code = if ($bridge.Closed) { 'CANCELLED' } elseif ([datetime]::UtcNow -ge $bridge.DeadlineUtc.AddSeconds(1)) { 'TIMEOUT' } else { $null }
+    [System.Threading.Monitor]::Enter($bridge.SyncRoot)
+    try {
+        $code = Get-AgentHarnessCodeModeStopCode -State $bridge
+        if ($code -or $bridge.Closed) { return & $fail ($code ?? 'CANCELLED') 'CodeMode is stopping; the request was not dispatched.' }
+        if ($bridge.Requests.Count -ge 1) { return & $fail 'BUDGET_EXCEEDED' 'The CodeMode request queue is full.' }
+        $bridge.Requests.Enqueue($request)
+        $null = $bridge.Wake.Set()
+    }
+    finally { [System.Threading.Monitor]::Exit($bridge.SyncRoot) }
+    while (-not $request.Signal.Wait(50)) {
+        $code = Get-AgentHarnessCodeModeStopCode -State $bridge
+        if (-not $code -and $bridge.Closed) { $code = 'CANCELLED' }
         if ($code) {
             [System.Threading.Monitor]::Enter($request.SyncRoot)
             try { if (-not $request.Done) { $request.Abandoned = $true } }
@@ -123,8 +144,14 @@ finally {
 [CmdletBinding()]
 param([Parameter(Mandatory = $true, Position = 0, ValueFromPipeline = $true)][AllowEmptyString()][string]$Message)
 process {
+    $collector = $__AgentCodeModeState
+    if (-not $collector.ProgressEnabled) { return }
     if ($Message.Length -gt 500) { $Message = $Message.Substring(0, 500) + '...' }
-    $__AgentCodeModeState.Progress.Enqueue($Message)
+    [System.Threading.Monitor]::Enter($collector.SyncRoot)
+    try {
+        if (-not $collector.Closed -and $collector.Progress.Count -lt 16) { $collector.Progress.Enqueue($Message) }
+    }
+    finally { [System.Threading.Monitor]::Exit($collector.SyncRoot) }
 }
 '@
     }
