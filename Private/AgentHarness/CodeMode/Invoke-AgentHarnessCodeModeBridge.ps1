@@ -52,6 +52,15 @@ function Invoke-AgentHarnessCodeModeBridge {
                 error = @{ code = 'BUDGET_EXCEEDED'; message = 'Decision result exceeds the bridge size limit; no partial decision was returned.'; retryable = $false }
             }
         }
+        elseif ($State.MaxNestedResultChars -gt 0 -and $json.Length -gt $State.MaxNestedResultChars) {
+            $json = ConvertTo-Json -InputObject (New-AgentHarnessCodeModeBatchError $request 'BUDGET_EXCEEDED' 'The serialized bridge reply exceeded its limit and was omitted.' -Truncated) -Compress
+        }
+        if (-not $Cancel) {
+            Write-AgentHarnessCodeModeEvent $Context 'reply' @{
+                call_id = $id; tool = [string]$request.Name; operation = [string]$request.Operation
+                output_bytes = [Text.Encoding]::UTF8.GetByteCount($json)
+            }
+        }
         $null = Complete-AgentHarnessCodeModeRequest -Request $request -Response $json
         if (-not $Cancel) { break }
     }

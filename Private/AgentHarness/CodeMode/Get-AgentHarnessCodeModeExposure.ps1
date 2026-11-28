@@ -58,5 +58,9 @@ For independent calls, use Invoke-AgentTools -Calls @(@{name='<exact tool name>'
         $exceptions = @($Exposure.Keys | Where-Object { $_ -ne 'codemode' }) -join ', '
         $text += "`nOnly mode defers all other schemas. The only direct tools besides codemode are these interaction/control exceptions: $exceptions."
     }
+    if ($Context.CodeModeOptions) {
+        $limits = $Context.CodeModeOptions
+        $text += "`nInvocation ceilings: $($limits.MaxBridgeRequests) shared requests; $($limits.MaxConcurrency) batch concurrency; discovery page $($limits.MaxDiscoveryPageSize), query $($limits.MaxDiscoveryQueryChars) characters; timeout default $($limits.DefaultTimeoutSeconds)s/max $($limits.MaxTimeoutSeconds)s; $($limits.MaxResults) explicit results. Use smaller discovery pages when configured below the helper default of 10."
+    }
     $text
 }

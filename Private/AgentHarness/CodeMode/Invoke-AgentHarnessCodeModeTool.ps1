@@ -1,11 +1,56 @@
 function Invoke-AgentHarnessCodeModeTool {
+    param([hashtable]$Arguments, [hashtable]$Context, [Threading.CancellationToken]$CancellationToken = [Threading.CancellationToken]::None)
+
+    $priorId = $Context.CodeModeTelemetryOuterId
+    $priorExecutionId = $Context.CodeModeTelemetryExecutionId
+    $priorCallId = $Context.PayloadCallId
+    $Context.CodeModeTelemetryOuterId = if ($priorCallId) { $priorCallId } else { [guid]::NewGuid().ToString('N') }
+    $Context.CodeModeTelemetryExecutionId = [guid]::NewGuid().ToString('N')
+    $priorRequestCount = $Context.CodeModeTelemetryRequestCount
+    $Context.CodeModeTelemetryRequestCount = 0
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $text = $null
+    try {
+        $Context.CodeModeOptions = Get-AgentHarnessCodeModeOptions -Limits $Context.CodeModeOptions
+        Write-AgentHarnessCodeModeEvent $Context 'started' @{}
+        $text = Invoke-AgentHarnessCodeModeExecution -Arguments $Arguments -Context $Context -CancellationToken $CancellationToken
+        $text
+    }
+    finally {
+        $metadata = @{ duration_ms = $timer.ElapsedMilliseconds; status = 'interrupted' }
+        if ($null -ne $text) {
+            $metadata.output_bytes = [Text.Encoding]::UTF8.GetByteCount([string]$text)
+            if ($text -like 'ERROR:*') { $metadata.status = 'rejected'; $metadata.error_code = ($text -split ':', 3)[1].Trim() }
+            else {
+                try {
+                    $envelope = ConvertFrom-Json -InputObject $text -AsHashtable -NoEnumerate -ErrorAction Stop
+                    $metadata.status = $envelope.status; $metadata.error_code = $envelope.error.code
+                    $metadata.truncated = [bool]$envelope.truncated
+                }
+                catch { $metadata.status = 'failed' }
+            }
+        }
+        $metadata.requests = [int]$Context.CodeModeTelemetryRequestCount
+        if ($Context.CodeModeState) { $metadata.state_bytes = Get-AgentHarnessCodeModeStateBytes $Context.CodeModeState.Values }
+        try { Write-AgentHarnessCodeModeEvent $Context 'finished' $metadata }
+        finally {
+            $Context.PayloadCallId = $priorCallId
+            $Context.CodeModeTelemetryOuterId = $priorId
+            $Context.CodeModeTelemetryExecutionId = $priorExecutionId
+            $Context.CodeModeTelemetryRequestCount = $priorRequestCount
+        }
+    }
+}
+
+function Invoke-AgentHarnessCodeModeExecution {
     # CodeMode: run approved raw PowerShell in a fresh, dedicated runspace; nested tool calls use the host bridge.
     # This is trusted execution with host-account privileges, not a sandbox.
     param([hashtable]$Arguments, [hashtable]$Context, [Threading.CancellationToken]$CancellationToken = [Threading.CancellationToken]::None)
 
     $ErrorActionPreference = 'Stop'
-    $defaultTimeout = 60
-    $maxTimeout = 300
+    $options = $Context.CodeModeOptions
+    $defaultTimeout = $options.DefaultTimeoutSeconds
+    $maxTimeout = $options.MaxTimeoutSeconds
     foreach ($key in $Arguments.Keys) {
         if ($key -cnotin @('code', 'description', 'timeout_seconds')) { return New-AgentHarnessCodeModeError 'INVALID_ARGUMENT' "Unknown codemode argument: $key" }
     }
@@ -14,7 +59,8 @@ function Invoke-AgentHarnessCodeModeTool {
         return New-AgentHarnessCodeModeError 'POLICY_DENIED' 'CodeMode requires both shell and write permission; no code was executed.'
     }
     if ($Arguments.code -isnot [string] -or [string]::IsNullOrWhiteSpace($Arguments.code)) { return New-AgentHarnessCodeModeError 'INVALID_ARGUMENT' 'code must be a nonblank string.' }
-    if ($Arguments.code.Length -gt 1MB) { return New-AgentHarnessCodeModeError 'INVALID_ARGUMENT' 'code cannot exceed 1,048,576 characters.' }
+    if ($Arguments.code.Length -gt $options.MaxScriptChars) { return New-AgentHarnessCodeModeError 'INVALID_ARGUMENT' "code cannot exceed $($options.MaxScriptChars) characters." }
+    if ($Context.MaxToolOutputChars -and $Context.MaxToolOutputChars -lt 512) { return New-AgentHarnessCodeModeError 'INVALID_ARGUMENT' 'CodeMode requires MaxToolOutputChars of at least 512 to preserve its JSON envelope.' }
     if ($Arguments.description -isnot [string] -or [string]::IsNullOrWhiteSpace($Arguments.description)) { return New-AgentHarnessCodeModeError 'INVALID_ARGUMENT' 'description must be a nonblank string.' }
     $timeout = $defaultTimeout
     if ($Arguments.ContainsKey('timeout_seconds')) {
@@ -34,13 +80,17 @@ function Invoke-AgentHarnessCodeModeTool {
     if ($CancellationToken.IsCancellationRequested) { return New-AgentHarnessCodeModeError 'CANCELLED' 'CodeMode was cancelled before execution; no code was run.' }
     $approval = "run CodeMode PowerShell in a fresh runspace (deadline ${timeout}s, FullLanguage, not sandboxed): $($Arguments.description.Trim())`n$($Arguments.code)"
     $approved = Confirm-AgentHarnessAction $Context $approval
+    Write-AgentHarnessCodeModeEvent $Context 'approval' @{ approval = $(if ($CancellationToken.IsCancellationRequested) { 'cancelled' } elseif ($approved) { if ($Context.YOLO) { 'auto_approved' } else { 'approved' } } else { 'denied' }) }
     if ($CancellationToken.IsCancellationRequested) { return New-AgentHarnessCodeModeError 'CANCELLED' 'CodeMode was cancelled before execution; no code was run.' }
     if (-not $approved) {
         return New-AgentHarnessCodeModeError 'APPROVAL_DENIED' 'The user denied this script; no code was executed.'
     }
+    if ($Context.CodeMode -notin @('On', 'Only') -or -not $Context.AllowShell -or -not $Context.AllowWrite) {
+        return New-AgentHarnessCodeModeError 'POLICY_DENIED' 'CodeMode permission changed during approval; no code was executed.'
+    }
 
     $limit = if ($Context.MaxToolOutputChars) { [int]$Context.MaxToolOutputChars } else { 8000 }
-    $nestedLimit = [int][Math]::Min([int]::MaxValue, [Math]::Max(65536L, 4L * $limit))
+    $nestedLimit = [int][Math]::Min($options.MaxNestedResultChars, [Math]::Max(65536L, 4L * $limit))
     $deadline = [datetime]::UtcNow.AddSeconds($timeout)
     $deadlineControl = [Threading.CancellationTokenSource]::new($timeout * 1000)
     $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($CancellationToken, $deadlineControl.Token)
@@ -49,7 +99,8 @@ function Invoke-AgentHarnessCodeModeTool {
     $state = [hashtable]::Synchronized(@{
             Results = [Collections.Generic.List[string]]::new()
             ResultChars = 0
-            MaxResultChars = $nestedLimit
+            MaxResultChars = [Math]::Min($nestedLimit, $options.MaxResultChars)
+            Options = $options
             Progress = [Collections.Concurrent.ConcurrentQueue[string]]::new()
             ProgressEnabled = -not $Context.Quiet
             NextProgressTick = 0L
@@ -61,7 +112,7 @@ function Invoke-AgentHarnessCodeModeTool {
             DeadlineToken = $execution.DeadlineToken
             CancellationToken = $execution.CancellationToken
             ToolCalls = 0
-            MaxToolCalls = 100
+            MaxToolCalls = $options.MaxBridgeRequests
             MaxNestedResultChars = $nestedLimit
             Redirected = $false
         })
@@ -69,6 +120,7 @@ function Invoke-AgentHarnessCodeModeTool {
     $run = @{ Pipeline = $null; Async = $null; Stop = $null; Observed = $false }
     $status = 'completed'; $errorInfo = $null; $abandoned = $false
     $stopCode = $null; $finished = $false
+    $retention = [Collections.Generic.List[IDisposable]]::new()
     $priorExecution = $Context.CodeModeExecution
     $hadExecution = $Context.ContainsKey('CodeModeExecution')
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -92,6 +144,19 @@ function Invoke-AgentHarnessCodeModeTool {
         $ps.Runspace = $runspace
         $null = $ps.AddScript($Arguments.code)
         $output = [Management.Automation.PSDataCollection[psobject]]::new()
+        if (-not ('SpiAgentHarness.CodeModeRetention`1' -as [type])) {
+            Add-Type -Path (Join-Path $PSScriptRoot 'CodeModeRetention.cs') -ErrorAction Stop
+        }
+        $state.Retention = @{}
+        $state.Retention.output = [SpiAgentHarness.CodeModeRetention[psobject]]::new($output, $options.MaxOutputRecords)
+        $retention.Add($state.Retention.output)
+        foreach ($streamName in 'Error', 'Warning', 'Information', 'Verbose', 'Debug', 'Progress') {
+            $stream = $ps.Streams.$streamName
+            $type = ('SpiAgentHarness.CodeModeRetention`1' -as [type]).MakeGenericType($stream.GetType().GetGenericArguments())
+            $watch = [Activator]::CreateInstance($type, @($stream, [int]$options.MaxDiagnosticRecords))
+            $state.Retention[$streamName.ToLowerInvariant()] = $watch
+            $retention.Add($watch)
+        }
         $inputData = [Management.Automation.PSDataCollection[psobject]]::new()
         $inputData.Complete()
         if (-not (Get-AgentHarnessCodeModeStopCode -State $state)) {
@@ -164,7 +229,9 @@ function Invoke-AgentHarnessCodeModeTool {
         $runs = @()
         if ($run.Pipeline) { $runs = @($run) }
         if (-not $finished -and -not $abandoned) { $abandoned = -not (Stop-AgentHarnessCodeModePipelines -Runs $runs) }
-        Close-AgentHarnessCodeModePipelines -Runs $runs -Resources @($output, $inputData, $runspace, $state.Wake, $cancel, $deadlineControl) -Deferred:$abandoned
+        $Context.CodeModeTelemetryRequestCount = $state.ToolCalls + [int]$state.DiscoveryCalls + [int]$state.StateCalls
+        Close-AgentHarnessCodeModePipelines -Runs $runs -Resources ($retention.ToArray() + @($output, $inputData, $runspace, $state.Wake, $cancel, $deadlineControl)) -Deferred:$abandoned
+        Write-AgentHarnessCodeModeEvent $Context 'cleanup' @{ cleanup_pending = [bool]($abandoned -or $state.WorkerCleanupPending) }
     }
 }
 

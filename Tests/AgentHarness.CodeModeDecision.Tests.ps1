@@ -40,13 +40,17 @@
         # A loopback listener permits a connection but never sends a response. Do not let host proxy settings
         # route this synthetic request off-machine.
         $inFlight = & $module {
+            # Compile the cleanup helper before timing network cancellation. Cold Add-Type can
+            # otherwise consume the token before a socket is sent on a busy test host.
+            Initialize-AgentHarnessTaskCleanup
             $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
             $source = [Threading.CancellationTokenSource]::new()
             $priorProxy = [Net.Http.HttpClient]::DefaultProxy
-            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $timer = [Diagnostics.Stopwatch]::new()
             try {
                 [Net.Http.HttpClient]::DefaultProxy = [Net.WebProxy]::new()
                 $listener.Start()
+                $timer.Start()
                 $source.CancelAfter(1500)
                 $caught = $null
                 try {

@@ -1,5 +1,20 @@
 function Confirm-AgentHarnessAction {
     param($Ctx, [string]$Description)
+
+    $approved = Confirm-AgentHarnessActionCore -Ctx $Ctx -Description $Description
+    if ($Ctx.CodeModeExecution) {
+        Write-AgentHarnessCodeModeEvent $Ctx 'approval' @{
+            call_id = $Ctx.CodeModeTelemetryNestedId ?? $Ctx.PayloadCallId
+            approval = $(if (Get-AgentHarnessCodeModeStopCode -State $Ctx.CodeModeExecution) { 'cancelled' }
+                elseif ($approved) { if ($Ctx.YOLO) { 'auto_approved' } else { 'approved' } }
+                elseif ($Ctx.ApprovalFeedback) { 'redirected' } else { 'denied' })
+        }
+    }
+    $approved
+}
+
+function Confirm-AgentHarnessActionCore {
+    param($Ctx, [string]$Description)
     $Ctx.ApprovalFeedback = $null
     $execution = $Ctx.CodeModeExecution
     if ($execution -and (Get-AgentHarnessCodeModeStopCode -State $execution)) { return $false }

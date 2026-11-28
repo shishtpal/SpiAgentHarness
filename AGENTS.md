@@ -12,3 +12,4 @@
 - Use isolated fixtures, mocked provider requests, and synthetic files. Never send repository contents or credentials to live providers. Check normal Continue preference and terminating errors; preserve JSON arrays so tool arguments accept only JSON objects.
 - Keep local `mcp.json` untracked, and never print its values. Do not copy user configuration or global skills into automated fixtures. Live MCP smoke tests require explicit opt-in.
 - Update relevant Docs when behavior or usage changes. Check `git diff --check` and report results and material limitations.
+- Keep CodeMode telemetry bounded and metadata-only; invocation quotas must not widen permissions or silently delete inherited state.

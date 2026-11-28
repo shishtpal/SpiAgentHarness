@@ -186,7 +186,7 @@ The Kilo and Cline referers and titles match their [Kilo provider source](https:
 | `-NoBuiltinTools` | off | Do not register the built-in tools. |
 | `-AllowWrite` | on | Enables `write_file`, `edit_file` and the staged file-write workflow. Destination changes require confirmation unless `-YOLO` is active. `-AllowWrite:$false` disables all these tools. |
 | `-CodeMode` | `Off` | `On` adds `codemode`; `Only` defers ordinary schemas and retains CodeMode and built-in interaction/stop/abort exceptions. Raw PowerShell is **not sandboxed**. See [CodeMode](#codemode). |
-| `-CodeModeConfigPath` | unset | Explicit JSON file with one `Mode` property; relative to the working directory. An explicit `-CodeMode` overrides a valid file. |
+| `-CodeModeConfigPath` | unset | Explicit JSON file with `Mode` and optional tightening `Limits`; relative to the working directory. An explicit `-CodeMode` overrides the file's mode. |
 | `-NoShellTool` | off | Disable `run_powershell`, `start_powershell`, `poll_powershell`, `stop_powershell` and `run_python`. `-AllowShell` remains supported; `-AllowShell:$false` also disables them. **Commands are not sandboxed.** |
 | `-NoSubAgents` | off | Disable `spawn_agent`, `agent_status`, `wait_agent` and `stop_agent`. Children always use this flag to prevent recursive delegation. Disabling shell execution also removes `spawn_agent`. |
 | `-MaxSubAgents` | `3` | Maximum active children launched by this invocation, from 1 to 16. Completed, failed, stopped or interrupted children release their slot. |
@@ -642,6 +642,8 @@ For independent calls, `Invoke-AgentTools -Calls <array> [-ThrottleLimit <1..8>]
 `-CodeMode Only` keeps CodeMode and the available built-in `ask_user`, `show_interactive_menu`, `stop_powershell`, `stop_agent`, and `abort_file_write` tools directly callable. Other authorized tools can be found with `Find-AgentTool` or listed with `Get-AgentTools` inside CodeMode. Use `Get-AgentTool -Name <exact name>` for the full schema and `Invoke-AgentTool` to run it with normal approvals. See [Phase 03](CodeMode/README.md#phase-03-discovery-and-exposure) for paging, configuration, and the mode comparison example.
 
 Use `Save-AgentState`, `Get-AgentState`, and `Remove-AgentState` for small JSON values across CodeMode scripts. Updates are staged until successful completion. Context exports include committed state, and `-ContextPath` forks an independent copy. Without an export, state is in memory only. Never store secrets. With an authorized and credentialed general decision package, `Invoke-AgentDecision` runs typed questions against its configured active profile after separate approval (unless `-YOLO`), with no chat fallback. `-PassThru` reports `CodeModeDecisionUsage` separately from chat token totals. See [Phase 04](CodeMode/README.md#phase-04-session-state-and-decisions) for limits, retention, and a classify/filter example.
+
+Optional configuration `Limits` tighten script/time/request/concurrency/output/diagnostic/state/discovery ceilings. CodeMode requires `MaxToolOutputChars` of at least 512 and preserves valid JSON on overflow. `-PassThru` adds bounded `CodeModeTelemetry` metadata and `CodeModeTelemetryOmitted`; the existing trace logger displays the same events unless Quiet. No raw payloads or state values enter these events. See [Phase 06](CodeMode/README.md#phase-06-telemetry-and-hardening) for the complete configuration reference, troubleshooting and rollback to Off, and the [changelog](CodeMode/CHANGELOG.md).
 
 ### Asking the user questions
 

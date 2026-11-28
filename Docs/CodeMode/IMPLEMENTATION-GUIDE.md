@@ -6,6 +6,7 @@
 4. Keep default behavior Off and backward compatible. Development-only capability gates are allowed until all dependencies are ready. Do not advertise incomplete features. Check help, config precedence, session resume and provider compatibility.
 5. At each phase gate: run focused tests and existing regression suite, inspect diff, update user documentation and PROGRESS.md, report test outcomes and known limitations. Stop if a safety-critical gate fails. No commits or pushes unless separately requested.
 6. Add examples that actually match implementation. Update existing AGENTS.md only with concise relevant instructions, never replace its content. Keep docs in existing docs conventions.
+7. Keep CodeMode telemetry metadata-only and bounded. New invocation limits must not widen permissions, silently remove inherited state or change snapshot compatibility ceilings. Include JSON-escaping/large-error overflow regressions and warm up native helpers outside timed network assertions.
 
 ## Definition of done for every phase
 

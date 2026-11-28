@@ -213,10 +213,14 @@
     Invoke-AgentTools batches independent calls with ordered results and a
     bounded throttle (only audited read-only tools run in parallel). Deadline
     or cancellation stops further dispatch; completed effects are not undone.
+    PassThru includes bounded metadata-only CodeModeTelemetry and its omitted
+    event count. MaxToolOutputChars must be at least 512 for CodeMode execution.
     See Docs/CodeMode/README.md.
 
 .PARAMETER CodeModeConfigPath
-    Explicit JSON file with one Mode property (Off, On or Only). Relative paths
+    Explicit JSON file with Mode (Off, On or Only) and optional Limits object.
+    Limits can tighten documented application ceilings; they never grant policy.
+    Relative paths
     resolve against WorkingDirectory. An explicit -CodeMode overrides a valid file.
 
 .EXAMPLE
@@ -397,9 +401,13 @@ function Invoke-AgentHarness {
     }
 
     $root = (Resolve-Path -LiteralPath $WorkingDirectory -ErrorAction Stop).ProviderPath
+    $codeModeOptions = $null
     $CodeMode = Resolve-AgentHarnessCodeMode -Mode $CodeMode -Explicit:($PSBoundParameters.ContainsKey('CodeMode')) `
         -ConfigPath $CodeModeConfigPath -Root $root -AllowShell:($AllowShell -and -not $NoShellTool) `
-        -AllowWrite:$AllowWrite -NoBuiltinTools:$NoBuiltinTools
+        -AllowWrite:$AllowWrite -NoBuiltinTools:$NoBuiltinTools -Options ([ref]$codeModeOptions)
+    if ($CodeMode -ne 'Off' -and $MaxToolOutputChars -lt 512) {
+        throw 'CodeMode requires MaxToolOutputChars of at least 512 to preserve its JSON envelope.'
+    }
     $personaName = Get-AgentHarnessPersonaName -AgentProfile $AgentProfile -PretendAgent $PretendAgent
     $ctx = @{
         PersonaName     = $personaName
@@ -412,6 +420,7 @@ function Invoke-AgentHarness {
         AllowShell      = [bool]($AllowShell -and -not $NoShellTool)
         MaxToolOutputChars = $MaxToolOutputChars
         CodeMode        = $CodeMode
+        CodeModeOptions = $codeModeOptions
         FileWriteState  = New-AgentHarnessFileWriteState -Options $FileWriteOptions
         ToolPayloadDiagnostics = [bool]$ToolPayloadDiagnostics
         ShellProcesses  = [ordered]@{}
@@ -436,6 +445,7 @@ function Invoke-AgentHarness {
         AutoCompact = New-AgentHarnessCompactionState -Enabled ([bool]$AutoCompact) -Budget $AutoCompactBudget -ArchiveRoot $AutoCompactArchivePath -MeasureOnly ([bool]$NoAutoCompactArchive)
     }
 
+    if ($CodeMode -ne 'Off') { $ctx.CodeModeLog = $log }
     if ($AutoCompact) {
         $ctx.SubAgentOptions.AutoCompact = $true
         $ctx.SubAgentOptions.AutoCompactBudget = $AutoCompactBudget
@@ -770,6 +780,10 @@ function Invoke-AgentHarness {
                 $usage = @()
                 if ($ctx.CodeModeDecisionUsage) { $usage = $ctx.CodeModeDecisionUsage.ToArray() }
                 $result | Add-Member -NotePropertyName CodeModeDecisionUsage -NotePropertyValue $usage
+                $events = @()
+                if ($ctx.CodeModeTelemetry) { $events = $ctx.CodeModeTelemetry.ToArray() }
+                $result | Add-Member -NotePropertyName CodeModeTelemetry -NotePropertyValue $events
+                $result | Add-Member -NotePropertyName CodeModeTelemetryOmitted -NotePropertyValue ([int]$ctx.CodeModeTelemetryOmitted)
             }
             $result
         }

@@ -28,7 +28,7 @@ end {
     [System.Threading.Monitor]::Enter($collector.SyncRoot)
     try {
         if ($collector.Closed) { return }
-        if ($collector.ResultChars + $json.Length -gt $collector.MaxResultChars) {
+        if ($collector.Results.Count -ge $collector.Options.MaxResults -or $collector.ResultChars + $json.Length -gt $collector.MaxResultChars) {
             throw "BUDGET_EXCEEDED: explicit results exceed $($collector.MaxResultChars) JSON characters."
         }
         $collector.Results.Add($json)
@@ -52,7 +52,7 @@ param(
     [ValidateRange(1, 8)][int]$ThrottleLimit = 4
 )
 if ($Calls -isnot [array]) { throw 'INVALID_ARGUMENT: Calls must be an array of {name, arguments} entries.' }
-if ($Calls.Count -gt 100) { throw 'BUDGET_EXCEEDED: A batch cannot contain more than 100 bridge slots; no calls ran.' }
+if ($Calls.Count -gt $__AgentCodeModeState.MaxToolCalls) { throw 'BUDGET_EXCEEDED: The batch exceeds the configured bridge slots; no calls ran.' }
 $r = Invoke-AgentCodeModeRequest -Name 'Invoke-AgentTools' -Operation batch -Arguments @{ calls = $Calls; throttle = $ThrottleLimit }
 if (-not $r.ok) { throw "$($r.error.code): $($r.error.message)" }
 , $r.data
@@ -87,8 +87,9 @@ $bridge = $__AgentCodeModeState
 $id = [guid]::NewGuid().ToString('N')
 $fail = {
     param($code, $message)
-    [ordered]@{ ok = $false; tool = $Name; call_id = $id; data = $null; error = [ordered]@{ code = $code; message = $message; retryable = $false }; truncated = $false }
+    [ordered]@{ ok = $false; tool = $Name.Substring(0, [Math]::Min(256, $Name.Length)); call_id = $id; data = $null; error = [ordered]@{ code = $code; message = $message; retryable = $false }; truncated = $false }
 }
+if ($Name.Length -gt 256) { return & $fail 'INVALID_ARGUMENT' 'Tool names cannot exceed 256 characters.' }
 if ($null -eq $Arguments) { $Arguments = @{} }
 if ($Arguments -isnot [System.Collections.IDictionary]) { return & $fail 'INVALID_ARGUMENT' 'Arguments must be a hashtable.' }
 try { $json = ConvertTo-Json -InputObject $Arguments -Depth 64 -Compress -WarningAction Stop -ErrorAction Stop }
@@ -96,7 +97,7 @@ catch {
     if ($Operation -in @('decision', 'state')) { return & $fail 'INVALID_ARGUMENT' 'Arguments could not be converted to JSON.' }
     return & $fail 'INVALID_ARGUMENT' "Arguments could not be converted to JSON: $($_.Exception.Message)"
 }
-if ($json.Length -gt 1048576) { return & $fail 'INVALID_ARGUMENT' 'Arguments exceed 1,048,576 JSON characters.' }
+if ($json.Length -gt $bridge.Options.MaxArgumentChars) { return & $fail 'INVALID_ARGUMENT' 'Arguments exceed the configured JSON character limit.' }
 $request = [hashtable]::Synchronized(@{
         Id = $id; Name = $Name; Arguments = $json; Operation = $Operation; Response = $null; Done = $false; Abandoned = $false
         Signal = [System.Threading.ManualResetEventSlim]::new($false)
@@ -106,7 +107,7 @@ try {
     try {
         $code = Get-AgentHarnessCodeModeStopCode -State $bridge
         if ($code -or $bridge.Closed) { return & $fail ($code ?? 'CANCELLED') 'CodeMode is stopping; the request was not dispatched.' }
-        if ($bridge.Requests.Count -ge 1) { return & $fail 'BUDGET_EXCEEDED' 'The CodeMode request queue is full.' }
+        if ($bridge.Requests.Count -ge $bridge.Options.QueueCapacity) { return & $fail 'BUDGET_EXCEEDED' 'The CodeMode request queue is full.' }
         $bridge.Requests.Enqueue($request)
         $null = $bridge.Wake.Set()
     }
@@ -146,10 +147,10 @@ param([Parameter(Mandatory = $true, Position = 0, ValueFromPipeline = $true)][Al
 process {
     $collector = $__AgentCodeModeState
     if (-not $collector.ProgressEnabled) { return }
-    if ($Message.Length -gt 500) { $Message = $Message.Substring(0, 500) + '...' }
+    if ($Message.Length -gt $collector.Options.MaxProgressChars) { $Message = $Message.Substring(0, $collector.Options.MaxProgressChars) }
     [System.Threading.Monitor]::Enter($collector.SyncRoot)
     try {
-        if (-not $collector.Closed -and $collector.Progress.Count -lt 16) { $collector.Progress.Enqueue($Message) }
+        if (-not $collector.Closed -and $collector.Progress.Count -lt $collector.Options.MaxProgressRecords) { $collector.Progress.Enqueue($Message) }
     }
     finally { [System.Threading.Monitor]::Exit($collector.SyncRoot) }
 }

@@ -26,7 +26,7 @@ These are implementation specifications, not source patches. The actual private 
 
 ## Phase 01-02 usage
 
-Status: Phases 01–05 implemented (see `PROGRESS.md`). For batches and cancellation see [Phase 05](#phase-05-batches-and-cancellation).
+Status: Phases 01-06 implemented (see `PROGRESS.md` for validation and limitations). For configuration and diagnostics see [Phase 06](#phase-06-telemetry-and-hardening).
 
 ```powershell
 Invoke-AgentHarness 'Summarize file sizes here' -CodeMode On
@@ -158,3 +158,72 @@ Write-AgentResult $replies
 - Console-host nested approval and menu waits, MCP and CodeMode decision I/O, and owned shell/Python waits cooperate with cancellation. A non-console host or a custom handler can block past the deadline; a late approval cannot authorize a supported operation. An in-flight interrupted stdio MCP exchange retires its connection; a canceled HTTP exchange is discarded without reconnecting. The server may already have acted.
 - On cancellation the harness requests stop for supervised processes started by the script, not earlier sibling processes. Arbitrary native starts inside raw PowerShell are not tracked reliably. The host gives active PowerShell pipelines up to about two seconds per cleanup group to stop; non-cooperative work is reported as pending and disposed after it exits. This is not a hard deadline or an OS sandbox.
 - Progress stays host-only. Up to 16 messages can wait; up to four are shown per 250 ms. Excess or undrained messages may be dropped, and `-Quiet` suppresses progress.
+
+## Phase 06: telemetry and hardening
+
+`-CodeModeConfigPath` accepts the existing Mode-only format and an optional `Limits` object. Explicit CLI mode overrides only Mode; supplied limits still apply, and invalid configuration fails even with `-CodeMode Off`. Unknown keys, null objects, fractions, strings, zero and values above the ceilings are rejected before provider/MCP setup. Settings apply per invocation and are not restored from context snapshots.
+
+```json
+{
+    "Mode": "Only",
+    "Limits": {
+        "MaxScriptChars": 65536,
+        "MaxTimeoutSeconds": 30,
+        "MaxBridgeRequests": 40,
+        "MaxConcurrency": 2,
+        "MaxDiagnosticRecords": 10,
+        "MaxStateBytes": 262144
+    }
+}
+```
+
+All settings below are integers. The default is also the maximum accepted value. Minimum is 1 except where specified. Names are case-sensitive. An omitted default timeout is lowered automatically when MaxTimeoutSeconds is below 60; an explicitly supplied default must fit the maximum.
+
+| Limit | Default / ceiling | Unit and behavior |
+|---|---:|---|
+| MaxScriptChars | 1,048,576 | Script characters; checked before parsing/approval |
+| DefaultTimeoutSeconds | 60 | Script deadline, including nested waits |
+| MaxTimeoutSeconds | 300 | Clamp for requested timeout |
+| MaxBridgeRequests | 100 | Shared tool, batch slot, discovery, state and decision budget |
+| QueueCapacity | 1 | Pending request ceiling; pinned to one by the owner-thread design |
+| MaxConcurrency | 8 | Clamp for batch throttle; default requested throttle remains four |
+| MaxArgumentChars | 1,048,576 | Serialized request characters |
+| MaxNestedResultChars | 4,194,304 | Serialized nested reply characters; minimum 4,096 |
+| MaxResultChars | 4,194,304 | Explicit collector characters |
+| MaxResults | 1,000 | Explicit result count, including null and empty values |
+| MaxBatchResultChars | 4,194,304 | Whole batch reply characters; minimum 262,144 reserves metadata for every slot |
+| MaxDiagnosticRecords | 20 | Retained records per error/warning/information/verbose/debug/progress stream |
+| MaxOutputRecords | 200 | Retained incidental pipeline records |
+| MaxProgressRecords | 16 | Pending Write-AgentProgress messages |
+| MaxProgressChars | 500 | Characters per progress message |
+| MaxDiscoveryPageSize | 50 | Largest requested page; helper default remains 10 |
+| MaxDiscoveryQueryChars | 256 | Search query characters |
+| MaxStateKeys | 256 | Keys permitted for new state entries |
+| MaxStateValueBytes | 65,536 | UTF-8 JSON bytes per saved value |
+| MaxStateBytes | 1,048,576 | UTF-8 bytes of state keys plus JSON values |
+| MaxTelemetryEvents | 512 | Retained metadata events per invocation; oldest dropped first |
+
+The nested dispatcher and explicit collector additionally use the tighter existing limit `max(65536, 4 * MaxToolOutputChars)`. The final model-facing envelope uses `-MaxToolOutputChars`, which must be at least 512 for CodeMode execution. Overflow reduces fields before serializing, preserves status/error metadata, sets `truncated`, and reports `omitted` record/result counts where applicable. A failed result-size gate prevents state commit. Nested JSON escaping counts toward the transport ceiling. Inherited state still loads under the original snapshot ceilings; tighter quotas constrain subsequent writes without deleting saved data.
+
+Single and batch tool names are limited to 256 characters, including failure replies. Locally rejected names or argument payloads do not reach the owner-thread request budget.
+
+`-PassThru` returns `CodeModeTelemetry` and `CodeModeTelemetryOmitted`. Events also use the existing information-stream logger when the trace is visible. Each has `outer_call_id` and a unique `execution_id`; nested requests/replies add internal `call_id`, tool and operation. Metadata includes duration, status/error code, approval outcome, request count, serialized UTF-8 output bytes, truncation, committed state bytes, pending cleanup and available decision token usage. Batch item duration measures its owner dispatch group, including shared preparation/wait time. No nested event becomes a provider tool message. Telemetry is memory-only, is not exported in context, and creates no log file or retention policy of its own. Quiet hides trace output but retains bounded PassThru metadata.
+
+Events exclude script text, descriptions, arguments, tool outputs, exception prose, state values, evidence and credentials. Ordinary approval prompts, tool traces, explicitly returned data and existing prompt/context files keep their established behavior; metadata-only telemetry does not make those paths secret stores. `-ToolPayloadDiagnostics` is the existing opt-in debug view for payload type/length boundaries; it also keeps batch execution on the owner thread. There is no new raw payload debug log.
+
+These are application collection and transport limits, not memory/CPU isolation. A single object or string can allocate large amounts before collection, and arbitrary PowerShell/.NET code can allocate memory, consume CPU, access the network and launch untracked native processes. Cancellation requests cooperation and cannot hard-kill that work. Raw shell access can bypass individual file/network tool checks. Disable CodeMode with restrictive policies; untrusted tool metadata is data and never grants approval.
+
+Troubleshooting:
+
+| Symptom | Action |
+|---|---|
+| Invalid CodeModeConfigPath | Check Mode, exact limit names, integer types and allowed ranges; errors do not echo the file contents |
+| Discovery fails after tightening limits | Set an explicit smaller `-Limit` or shorter query |
+| BUDGET_EXCEEDED / truncated result | Return a concise summary, request smaller pages/batches, or adjust an explicitly tightened ceiling; inspect omitted counts |
+| State write rejected after resume | Reduce the staged value/map to fit the current quotas; existing snapshots remain intact |
+| Missing older telemetry | Inspect CodeModeTelemetryOmitted; retain the returned metadata yourself if needed |
+| Cleanup pending | A non-cooperative call may still be running; do not replay side effects automatically |
+
+Migration and rollback: existing Mode-only configuration remains valid. Switch to `-CodeMode Off` to restore ordinary exposure and preserve inherited/exported state. Remove invalid optional limits from a copy of your config if validation prevents startup. Do not delete snapshots or user state as part of rollback. No new dependency, public function export or import-time connection is required; recursive module loading and isolated relocated-fixture tests cover the new private files. No package publication is performed.
+
+Local release check: run the three regression commands in `IMPLEMENTATION-GUIDE.md` and the console suites when console code changes. `-CodeModeOnly` includes the synthetic MCP/provider workload (discover, dependent echo calls, filter, state save and one outer result) and prints measured schema estimates, returned UTF-8 bytes and inference counts for On/Only. Measurements describe a deterministic fixture, not production savings. Tests need local loopback networking for cancellation fixtures; no external provider or live MCP opt-in is used. For a manual provider smoke test, explicitly choose a tool-capable model, approve a small arithmetic/discovery script, save a context and resume it with Off; live service testing remains opt-in.

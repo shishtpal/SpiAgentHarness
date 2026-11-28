@@ -1,15 +1,42 @@
 function Invoke-AgentHarnessCodeModeNestedCall {
+    param([string]$Id, [string]$Name, [string]$ArgumentsJson, [hashtable]$State, [hashtable]$Context,
+        [string]$Operation = 'invoke', [hashtable]$Transaction, [switch]$Reserved, [switch]$Prepare)
+
+    $priorCallId = $Context.PayloadCallId
+    $priorNestedId = $Context.CodeModeTelemetryNestedId
+    $Context.CodeModeTelemetryNestedId = $Id
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $result = $null
+    try {
+        $result = Invoke-AgentHarnessCodeModeNestedExecution @PSBoundParameters
+        $result
+    }
+    finally {
+        $Context.PayloadCallId = $priorCallId
+        $Context.CodeModeTelemetryNestedId = $priorNestedId
+        if (-not $Prepare -and -not $Reserved) {
+            Write-AgentHarnessCodeModeEvent $Context 'request' @{
+                call_id = $Id; tool = $Name; operation = $Operation; duration_ms = $timer.ElapsedMilliseconds
+                status = $(if ($result.ok) { 'completed' } else { 'failed' }); error_code = $result.error.code
+                truncated = [bool]$result.truncated
+            }
+        }
+    }
+}
+
+function Invoke-AgentHarnessCodeModeNestedExecution {
     # Host-thread side of Invoke-AgentTool: policy, budget, schema validation, then the existing dispatcher.
     # Returns a normalized envelope as an ordered dictionary.
     param([string]$Id, [string]$Name, [string]$ArgumentsJson, [hashtable]$State, [hashtable]$Context,
         [string]$Operation = 'invoke', [hashtable]$Transaction, [switch]$Reserved, [switch]$Prepare)
 
-    $envelope = [ordered]@{ ok = $false; tool = $Name; call_id = $Id; data = $null; error = $null; truncated = $false }
+    $envelope = [ordered]@{ ok = $false; tool = $Name.Substring(0, [Math]::Min(256, $Name.Length)); call_id = $Id; data = $null; error = $null; truncated = $false }
     $fail = {
         param($code, $message, $retryable = $false)
         $envelope.error = [ordered]@{ code = $code; message = $message; retryable = [bool]$retryable }
         $envelope
     }
+    if ($Name.Length -gt 256) { return & $fail 'INVALID_ARGUMENT' 'Tool names cannot exceed 256 characters.' }
 
     # Batches reserve all slots up front. Single attempts are still counted even if denied or invalid.
     if (-not $Reserved) {
@@ -27,14 +54,16 @@ function Invoke-AgentHarnessCodeModeNestedCall {
     if ($Context.CodeMode -notin @('On', 'Only') -or -not $Context.AllowShell -or -not $Context.AllowWrite) { return & $fail 'POLICY_DENIED' 'CodeMode is no longer permitted; the tool was not run.' }
     if ($State.Redirected) { return & $fail 'APPROVAL_DENIED' 'The user supplied guidance at an earlier approval prompt; remaining nested calls are skipped.' }
     if ($Operation -eq 'state') {
-        return Invoke-AgentHarnessCodeModeStateRequest -Envelope $envelope -ArgumentsJson $ArgumentsJson -Transaction $Transaction
+        return Invoke-AgentHarnessCodeModeStateRequest -Envelope $envelope -ArgumentsJson $ArgumentsJson -Transaction $Transaction -Options $State.Options
     }
     $toolTable = $Context.CodeModeToolTable
     if ($Operation -eq 'discover') {
         try { $query = ConvertFrom-Json -InputObject $ArgumentsJson -AsHashtable -NoEnumerate -ErrorAction Stop }
         catch { $query = $null }
-        if ($query -isnot [hashtable] -or $query.limit -lt 1 -or $query.limit -gt 50 -or
-            $query.offset -lt 0 -or $query.offset -gt [int]::MaxValue -or ([string]$query.query).Length -gt 256) {
+        $pageLimit = if ($State.Options) { $State.Options.MaxDiscoveryPageSize } else { 50 }
+        $queryLimit = if ($State.Options) { $State.Options.MaxDiscoveryQueryChars } else { 256 }
+        if ($query -isnot [hashtable] -or $query.limit -lt 1 -or $query.limit -gt $pageLimit -or
+            $query.offset -lt 0 -or $query.offset -gt [int]::MaxValue -or ([string]$query.query).Length -gt $queryLimit) {
             return & $fail 'INVALID_ARGUMENT' 'Invalid discovery request.'
         }
         $envelope.data = Get-AgentHarnessCodeModeDiscovery -Arguments $query -ToolTable $toolTable

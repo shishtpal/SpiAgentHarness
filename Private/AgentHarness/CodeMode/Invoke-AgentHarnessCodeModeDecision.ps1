@@ -92,6 +92,13 @@ function Invoke-AgentHarnessCodeModeDecision {
             Tool = $Envelope.tool; CallId = $Envelope.call_id; Provider = $result.Provider
             RequestedModel = $result.RequestedModel; Model = $result.Model; Usage = $result.Usage
         })
+    $usage = $result.Usage
+    Write-AgentHarnessCodeModeEvent $Context 'decision_usage' @{
+        call_id = $Envelope.call_id; tool = $Envelope.tool
+        prompt_tokens = $usage.prompt_tokens ?? $usage.input_tokens
+        completion_tokens = $usage.completion_tokens ?? $usage.output_tokens
+        total_tokens = $usage.total_tokens
+    }
     $Envelope.ok = $true
     $Envelope.data = $result | Select-Object Answers, Summary, RequestedModel, Model, Provider, ServedBy, Id, Usage, ElapsedMilliseconds
     $Envelope

@@ -53,3 +53,5 @@ pwsh -NoProfile -File ./Tests/Invoke-Sound.Tests.ps1
 ```
 
 Tests use temporary module fixtures and do not read local MCP configuration or user skills. The opt-in MCP smoke script connects to the selected server; it is separate from the automated suite.
+
+CodeMode supports optional tightening limits and bounded metadata telemetry through `-PassThru`. See the [configuration and troubleshooting guide](Docs/CodeMode/README.md#phase-06-telemetry-and-hardening) and [changelog](Docs/CodeMode/CHANGELOG.md). Switch to `-CodeMode Off` to roll back exposure while preserving saved state.

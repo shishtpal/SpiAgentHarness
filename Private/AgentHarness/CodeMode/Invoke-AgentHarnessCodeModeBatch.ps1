@@ -32,15 +32,18 @@ function Invoke-AgentHarnessCodeModeBatch {
     $stopCode = Get-AgentHarnessCodeModeStopCode -State $State
     if ($stopCode) { return & $failBatch $stopCode 'CodeMode stopped before the batch was reserved; nothing was dispatched.' }
     $State.ToolCalls += $count
-    $throttle = [int]$batch.throttle
+    $maxConcurrency = if ($State.Options) { $State.Options.MaxConcurrency } else { 8 }
+    $throttle = [int][Math]::Min($batch.throttle, $maxConcurrency)
     # Bound both each envelope and the entire serialized response, independently of the public limit.
-    $slotLimit = [int][Math]::Min($State.MaxNestedResultChars, [Math]::Floor((4MB - $count - 128) / [Math]::Max(1, $count)))
+    $batchLimit = if ($State.Options) { $State.Options.MaxBatchResultChars } else { 4MB }
+    $slotLimit = [int][Math]::Min($State.MaxNestedResultChars, [Math]::Floor(($batchLimit - $count - 128) / [Math]::Max(1, $count)))
     $results = [Collections.Generic.List[string]]::new($count)
     $runtime = @{ Pool = $null }
     try {
         for ($i = 0; $i -lt $count;) {
             Write-AgentHarnessCodeModeProgress -State $State -Context $Context
             $item = $items[$i]
+            $waveTimer = [Diagnostics.Stopwatch]::StartNew()
             $width = 1
             $stopCode = Get-AgentHarnessCodeModeStopCode -State $State
             if ($stopCode) {
@@ -59,7 +62,16 @@ function Invoke-AgentHarnessCodeModeBatch {
                 }
                 else { $item.Envelope = Invoke-AgentHarnessCodeModeBatchSlot -Item $item -State $State -Context $Context }
             }
-            foreach ($slot in $items[$i..($i + $width - 1)]) { $results.Add((Format-AgentHarnessCodeModeBatchItem -Item $slot -Limit $slotLimit)) }
+            foreach ($slot in $items[$i..($i + $width - 1)]) {
+                $json = Format-AgentHarnessCodeModeBatchItem -Item $slot -Limit $slotLimit
+                $results.Add($json)
+                $reported = ConvertFrom-Json -InputObject $json -AsHashtable -NoEnumerate
+                Write-AgentHarnessCodeModeEvent $Context 'request' @{
+                    call_id = $slot.Id; tool = $slot.Name; operation = 'batch_item'; duration_ms = $waveTimer.ElapsedMilliseconds
+                    status = $(if ($reported.ok) { 'completed' } else { 'failed' }); error_code = $reported.error.code
+                    truncated = [bool]$reported.truncated; output_bytes = [Text.Encoding]::UTF8.GetByteCount($json)
+                }
+            }
             $i += $width
         }
     }
@@ -81,7 +93,7 @@ function New-AgentHarnessCodeModeBatchError {
     param([hashtable]$Item, [string]$Code, [string]$Message, [switch]$Truncated)
 
     [ordered]@{
-        ok = $false; tool = $Item.Name; call_id = $Item.Id; data = $null; truncated = [bool]$Truncated
+        ok = $false; tool = ([string]$Item.Name).Substring(0, [Math]::Min(256, ([string]$Item.Name).Length)); call_id = $Item.Id; data = $null; truncated = [bool]$Truncated
         error = [ordered]@{ code = $Code; message = $Message; retryable = $false }
     }
 }

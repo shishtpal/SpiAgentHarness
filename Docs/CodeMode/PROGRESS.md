@@ -19,7 +19,7 @@ Actual source mapping:
 | 03 | Implemented | Focused 273; full suites 21 / 2484 / 552 | See Phase 03 notes |
 | 04 | Implemented | Focused 371; full suites 21 / 2582 / 556 | See Phase 04 notes |
 | 05 | Implemented | Focused 434; full suites 21 / 2,645 / 564 | See Phase 05 notes |
-| 06 | Not started | — | — |
+| 06 | Implemented | Focused 467; full suites 21 / 2,678 / 566; console 9 / 22 / 19 | See Phase 06 notes |
 
 ## Phase 01 notes
 
@@ -167,3 +167,41 @@ Verification on PowerShell 7.6.9 / Windows (commands use `pwsh -NoProfile -File`
 - Changed PowerShell files parsed, C# helpers compiled, and UTF-8/CRLF/no-final-newline and Git diff whitespace checks passed. No live providers, real credentials, live MCP or PowerShell 7.0 runtime testing. No Git index-changing commands, commits, or pushes were issued.
 
 Limits: FullLanguage is not a sandbox or a hard deadline. Unknown, interactive, mutating, and shared-transport operations are never parallelized. A custom handler or non-console host can block the owner past the deadline; a late supported approval does not authorize work. Remote effects can outlive a cancelled exchange. Arbitrary native processes started directly in a script are not reliably owned, and an in-process .NET call can remain alive indefinitely. The harness does not kill such work or guess which external processes to terminate.
+
+## Phase 06 - Telemetry, limits and release hardening
+
+Implementation:
+- `Get-AgentHarnessCodeModeOptions.ps1` validates optional `Limits` in the existing config. Defaults are ceilings, so settings only tighten application budgets. `Resolve-AgentHarnessCodeMode.ps1` returns options alongside the existing mode result; CLI mode precedence and validation-before-connections remain intact. `Public/Invoke-AgentHarness.ps1` owns the options/logger and exposes bounded `CodeModeTelemetry` plus `CodeModeTelemetryOmitted` in active CodeMode PassThru results. CodeMode with `MaxToolOutputChars` below 512 now fails before provider work; Off keeps its existing minimum and behavior.
+- `Write-AgentHarnessCodeModeEvent.ps1` records only allowlisted metadata with outer provider call ID, unique execution ID and internal request IDs. It reuses the information-stream logger without files or exported telemetry. Execution, nested call, bridge, batch, approval and decision hooks record timing/status, approvals, total request count, output UTF-8 bytes, truncation, committed state bytes, cleanup and numeric usage when available. The bounded history drops oldest events and reports loss. Logger failures do not replay effects; engine interruption propagates after cleanup/ID restoration.
+- `CodeModeRetention.cs` bounds output/diagnostic record collections on engine threads without PowerShell callbacks. Observers are disposed with their pipelines, including deferred cleanup. Helpers now cap explicit result count, JSON characters, request arguments, queue, progress, discovery pages/queries and requested batch concurrency. Batch replies retain ordered collect-all errors within their configured ceiling. State saves enforce tighter key/value/total byte quotas while snapshot import/export retains the original absolute limits and does not delete inherited values.
+- `Format-AgentHarnessCodeModeResult.ps1` trims fields before serialization, preserves the status/error code and valid JSON, and reports dropped record/result counts. All serialized bridge replies, including JSON escape expansion, are checked before delivery. Failed result-size gates continue to prevent state commit. Model instructions include the configured request, concurrency, discovery, result and time limits.
+
+Prior-phase review outcomes:
+- Phase 01: fixed large exception messages escaping the final envelope budget and being sliced by the ordinary dispatcher. Added a post-approval outer policy recheck before execution. Existing approval, timeout, runspace isolation and Off regressions remain in the focused suite.
+- Phase 02: preserved the outer payload call ID across nested dispatch, correlated internal IDs without adding provider messages, and applied the serialized response cap to ordinary replies as well as discovery/decisions. Single tool names now share batches' 256-character ceiling so invalid names cannot inflate failure envelopes.
+- Phase 03: retained live registry/metadata checks, exact names, direct-guess denial in Only and untrusted-metadata guidance. Mode-only configs still work; optional limits do not grant tools or permissions.
+- Phase 04: kept committed state outside messages/telemetry, retained atomic save/resume branching and rollback, and preserved absolute snapshot compatibility when limits tighten. Decision events accept numeric usage and omit evidence/provider response bodies.
+- Phase 05: retained audited-handler parallelism, queue cancellation and process ownership. Cleanup now finishes or transfers ownership before telemetry logging; native retention observers follow deferred pipelines. The loopback decision fixture warms up native cleanup outside the network timer. The restricted runner blocked loopback sockets, so harness validation uses an approved runner with local networking; no live services or paid calls were used.
+
+Changed files (in addition to this ledger):
+- New: `Private/AgentHarness/CodeMode/Get-AgentHarnessCodeModeOptions.ps1`, `Write-AgentHarnessCodeModeEvent.ps1`, `CodeModeRetention.cs`; `Tests/AgentHarness.CodeModeHardening.Tests.ps1`; `Docs/CodeMode/CHANGELOG.md`.
+- Runtime: `Public/Invoke-AgentHarness.ps1`, `Private/AgentHarness/Confirm-AgentHarnessAction.ps1`; CodeMode `Resolve-*`, `Get-*Helpers`, `Get-*Exposure`, `Invoke-*Tool`, `Invoke-*NestedCall`, `Invoke-*Bridge`, `Invoke-*Batch`, `Invoke-*State`, `Invoke-*Decision`, `Format-*Result`.
+- Tests: `Tests/AgentHarness.CodeMode.Tests.ps1`, `Tests/AgentHarness.CodeModeDecision.Tests.ps1`.
+- Guidance: `AGENTS.md`, `README.md`, `Docs/Invoke-AgentHarness.md`, `Docs/CodeMode/README.md`, `ARCHITECTURE.md`, `IMPLEMENTATION-GUIDE.md`. No public exports or manifest updates were needed; recursive import and relocated-module checks cover packaging.
+
+Acceptance: `AgentHarness.CodeModeHardening.Tests.ps1` covers large escaped exceptions, empty-result counts, option validation, policy revocation during approval, configured request/argument/result/discovery/state/concurrency limits, stream omissions, correlated payload-free metadata, bounded telemetry loss and logger failure. Its fake-provider/fake-MCP workload discovers a schema, invokes two dependent echo calls, filters, commits state, saves a coherent outer transcript and rolls back exposure by resuming with Off. The Phases 01-05 suites cover remaining approval/policy/recursion/stale-registry/state failure/cancellation/resource cases.
+
+Verification (PowerShell 7.6.9 / Windows 10.0.26200; commands use `pwsh -NoProfile -File`):
+- `Tests/Invoke-AgentHarness.Tests.ps1 -CodeModeOnly`: exit 0, 467 checks. Deterministic release measurements: On schema estimate 4,840, Only 1,615; both two mocked provider requests and 210 UTF-8 result bytes. These are fixture measurements, not production savings or provider-reported schema tokens.
+- `Tests/Invoke-ModuleIntegration.Tests.ps1`: exit 0, 21 checks. `Tests/Invoke-DecisionModel.Tests.ps1`: exit 0, 566 checks.
+- `Tests/Read-InteractiveText.Tests.ps1`, `Tests/Show-InteractiveMenu.Tests.ps1`, `Tests/Invoke-Sound.Tests.ps1`: exit 0, 9 / 22 / 19 checks.
+- Full `Tests/Invoke-AgentHarness.Tests.ps1`: exit 0, 2,678 checks. Recovery snapshot and protected-content compaction warnings came from synthetic fixtures. Earlier development runs exposed restricted loopback access and mixed fixture/test revisions; a concurrent full run also missed the existing six-second owner-ready gate. The final complete run used the current fixture and passed that gate unchanged.
+- Changed PowerShell files parsed; UTF-8/CRLF/no-final-newline and both working-tree/index Git whitespace checks passed, including final documentation verification. No staging, unstaging, commits, pushes, dependency installation or publication was performed by the agent.
+
+Limitations/manual checks: PowerShell 7.0 itself, live providers and live MCP were not exercised. Existing compatible-provider serialization and all three mocked decision protocols remain covered; this is not a claim of vendor-specific live compatibility. Collection counts and transport sizes cannot bound raw allocations, CPU consumption, the size of a single live object or arbitrary native work. FullLanguage can bypass individual tool ACLs; restrictive shell/write policies must disable CodeMode. Cancellation is cooperative and remote effects may outlive it. Telemetry is bounded and ephemeral, context state is plaintext, and no automatic replay or state deletion is introduced. See the Phase 06 user guide for complete limits, opt-in payload diagnostics, troubleshooting, rollback and a manual provider smoke procedure.
+
+## Phase 06 audit
+
+The working tree and index were clean at the start (base `3835a7e`). Reviewed the Phase 01-05 ledger and runtime, bridge, discovery/exposure, state, decisions, batch workers, cancellation and dispatcher implementations. Phase 06 reuses `Resolve-AgentHarnessCodeMode`, the invocation context and existing information-stream logger; no separate registry, connection or log file is needed. Private files are loaded recursively by `SpiAgentHarness.psm1`; no new public exports are needed.
+
+Review findings to cover with regressions: the outer formatter's last fallback can exceed the public output limit (especially a large thrown error), and the general dispatcher then slices its JSON. Diagnostics are limited only after execution, while empty explicit results have no count cap. The configuration currently accepts only Mode, and telemetry has no correlated metadata-only events. Add validated tightening limits, bounded collection retention, correlated events and a deterministic mocked release workload. State snapshot validation must keep its existing absolute compatibility limits when invocation quotas are tightened.

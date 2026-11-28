@@ -133,3 +133,6 @@ Assert-Harness (@(Get-HarnessRequests)[0].Body.tools.function.name -notcontains 
 . (Join-Path $PSScriptRoot 'AgentHarness.CodeModeBatch.Tests.ps1')
 . (Join-Path $PSScriptRoot 'AgentHarness.CodeModeLifecycle.Tests.ps1')
 . (Join-Path $PSScriptRoot 'AgentHarness.CodeModeMcpCancellation.Tests.ps1')
+
+# Phase 06: telemetry, resource ceilings and release regressions.
+. (Join-Path $PSScriptRoot 'AgentHarness.CodeModeHardening.Tests.ps1')
